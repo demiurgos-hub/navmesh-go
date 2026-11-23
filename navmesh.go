@@ -260,6 +260,10 @@ type Snapshot struct {
 	links        map[uint32]geom.Link
 	dependencies []surfaceTileDependency
 	incomplete   bool
+	// regions labels every polygon with its connected region, 0 for none; open
+	// marks regions that touch unloaded columns. See labelRegions.
+	regions []uint32
+	open    []bool
 }
 
 // NewSnapshot validates and copies a bundle, assembling every tile privately.
@@ -338,6 +342,7 @@ func assembleSnapshot(b artifact.Bundle) (*Snapshot, error) {
 			}
 		}
 	}
+	s.labelRegions()
 	return s, nil
 }
 

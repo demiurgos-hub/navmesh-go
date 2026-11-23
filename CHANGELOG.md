@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `Surface.PathPossible` reports in constant time, without allocating, whether
+  any route can join two surfaces of one snapshot, as A* `IsPathPossible` does.
+  Snapshot assembly labels connected regions through every Detour link,
+  including tile portals and attached authored links, treating links as two-way
+  and ignoring filters: `Unreachable` proves `FindPath` cannot complete,
+  `Complete` only that it may. Regions touching unloaded columns report
+  `Unloaded` when they differ. Labels add about four bytes per polygon.
+
 - `dynamic.Adopt` publishes a previously baked bundle for the exact source scene
   and configuration without baking or resolving it. It verifies source and
   settings fingerprints, identity, revision and complete column coverage, then

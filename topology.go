@@ -17,6 +17,8 @@ type surfaceTileDependency struct {
 	tile  TileRevision
 	first detour.DtPolyRef
 	count uint32
+	// labels is the offset of this tile's polygons in Snapshot.regions.
+	labels uint32
 }
 
 // Topology is immutable dependency metadata. It does not retain a runtime mesh,

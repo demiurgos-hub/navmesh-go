@@ -95,6 +95,8 @@ unknown fields and writes a completed bundle through a temporary file.
    `MoveWithoutVisited` omits the owned visited list when the host only needs
    final support. Scratch and search pools are lazy; give following agents a
    fresh local query instead of retaining a completed worker's search query.
+   `Surface.PathPossible` answers "can any route join these?" in constant time
+   from connected regions labelled at assembly, before paying for a search.
 5. For world changes, use `dynamic.World.Apply`, call `Prepare` on a host-owned
    worker, then `Commit` on the publication thread. Preparation rebuilds dirty
    columns and assembles an independent snapshot. Readers never observe tile

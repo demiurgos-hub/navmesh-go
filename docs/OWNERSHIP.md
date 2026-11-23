@@ -73,6 +73,11 @@ copied into query state. Queries invoke no gameplay callbacks. Snapshots are
 immutable and can be read concurrently. Surface handles include snapshot
 identity and cannot be persisted or silently used with another snapshot.
 
+Each snapshot labels its connected regions during assembly, so `NewSnapshot`
+and `RebuildColumns` pay for the labelling on the caller's thread and queries
+never do. The labels belong to the immutable snapshot: about four bytes per
+polygon, kept for every retained generation and freed with it.
+
 Query scratch grows lazily within configured limits. Full search pools are not
 created by projection or ordinary local following. A host should discard the
 job's search query after extracting owned results and create a separate query
