@@ -3,6 +3,7 @@ package navmesh
 import (
 	"errors"
 	"math"
+	"sort"
 
 	"github.com/demiurgos-hub/navmesh-go/artifact"
 	"github.com/demiurgos-hub/navmesh-go/detour"
@@ -55,21 +56,180 @@ func (s Surface) region() (uint32, bool) {
 	}
 	d := &s.snapshot.dependencies[slot]
 	i := uint32(s.ref - d.first)
-	if d.count == 0 || i >= d.count {
+	if d.count == 0 || i >= d.count || i >= uint32(len(d.components)) {
 		return 0, false
 	}
-	return s.snapshot.regions[d.labels+i], true
+	component := d.components[i]
+	if component == noComponent {
+		return 0, true
+	}
+	return s.snapshot.regions[d.labels+uint32(component)], true
 }
 
-// labelRegions joins every flagged polygon with its linked neighbours, across
-// tile borders and authored links alike, and numbers the resulting components
-// densely from 1. It runs once per assembly, so rebuilt snapshots relabel off the
-// caller's tick; a union-find pass is small next to building and linking tiles.
+// noComponent marks a polygon without flags: it belongs to no region.
+const noComponent = ^uint16(0)
+
+// tileRegions is one runtime tile's part of the region labels. Polygons joined
+// by links inside the tile form a component; that never changes for a tile, so
+// snapshots share it. The edges to other tiles follow the tile's links, and are
+// rebuilt for the tiles a rebuild relinks.
+type tileRegions struct {
+	// component maps each polygon to its component, numbered by first polygon.
+	component []uint16
+	// sides has, per component, a bit for every Detour side it has a portal on.
+	sides []uint8
+	// edges lists each linked component of another tile once per component.
+	edges []regionEdge
+}
+
+type regionEdge struct {
+	component, other uint16
+	slot             uint32
+}
+
+// regionScratch is reused across the tiles of one indexing pass.
+type regionScratch struct {
+	parent, label []uint16
+	keys          []uint64
+}
+
+// localRegions groups the flagged polygons of the tile in slot by the links that
+// stay inside it.
+func (s *Snapshot) localRegions(slot int, scratch *regionScratch) *tileRegions {
+	tile := s.mesh.GetTile(slot)
+	n := len(tile.Polys)
+	parent, label := resizeScratch(&scratch.parent, n), resizeScratch(&scratch.label, n)
+	for i := range parent {
+		parent[i], label[i] = uint16(i), noComponent
+	}
+	find := func(x uint16) uint16 {
+		for parent[x] != x {
+			parent[x] = parent[parent[x]]
+			x = parent[x]
+		}
+		return x
+	}
+	for i := range tile.Polys {
+		poly := &tile.Polys[i]
+		if poly.Flags == 0 {
+			continue
+		}
+		for j := poly.FirstLink; j != detour.DT_NULL_LINK; j = tile.Links[j].Next {
+			ref := tile.Links[j].Ref
+			if s.mesh.DecodePolyIdTile(ref) != uint32(slot) {
+				continue
+			}
+			other := s.mesh.DecodePolyIdPoly(ref)
+			if other >= uint32(n) || tile.Polys[other].Flags == 0 {
+				continue
+			}
+			if a, b := find(uint16(i)), find(uint16(other)); a < b {
+				parent[b] = a
+			} else {
+				parent[a] = b
+			}
+		}
+	}
+	r := &tileRegions{component: make([]uint16, n)}
+	for i := range tile.Polys {
+		poly := &tile.Polys[i]
+		if poly.Flags == 0 {
+			r.component[i] = noComponent
+			continue
+		}
+		root := find(uint16(i))
+		if label[root] == noComponent {
+			label[root] = uint16(len(r.sides))
+			r.sides = append(r.sides, 0)
+		}
+		r.component[i] = label[root]
+		for j := 0; j < int(poly.VertCount); j++ {
+			if poly.Neis[j]&detour.DT_EXT_LINK != 0 {
+				r.sides[label[root]] |= 1 << (poly.Neis[j] & 7)
+			}
+		}
+	}
+	return r
+}
+
+// regionEdges lists the components of other tiles that the tile in slot links
+// to. Every linked tile already has its components.
+func (s *Snapshot) regionEdges(slot int, scratch *regionScratch) []regionEdge {
+	tile, local := s.mesh.GetTile(slot), s.local[slot]
+	keys := scratch.keys[:0]
+	for i := range tile.Polys {
+		component := local.component[i]
+		if component == noComponent {
+			continue
+		}
+		for j := tile.Polys[i].FirstLink; j != detour.DT_NULL_LINK; j = tile.Links[j].Next {
+			ref := tile.Links[j].Ref
+			other := s.mesh.DecodePolyIdTile(ref)
+			if other == uint32(slot) || other >= uint32(len(s.local)) || s.local[other] == nil {
+				continue
+			}
+			polygon := s.mesh.DecodePolyIdPoly(ref)
+			if polygon >= uint32(len(s.local[other].component)) || s.local[other].component[polygon] == noComponent {
+				continue
+			}
+			keys = append(keys, uint64(component)<<48|uint64(other)<<16|uint64(s.local[other].component[polygon]))
+		}
+	}
+	scratch.keys = keys
+	if len(keys) == 0 {
+		return nil
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	unique := 1
+	for i := 1; i < len(keys); i++ {
+		if keys[i] != keys[i-1] {
+			keys[unique] = keys[i]
+			unique++
+		}
+	}
+	edges := make([]regionEdge, unique)
+	for i, key := range keys[:unique] {
+		edges[i] = regionEdge{component: uint16(key >> 48), slot: uint32(key >> 16), other: uint16(key)}
+	}
+	return edges
+}
+
+// index completes a snapshot whose runtime tiles are in place: it gives every
+// tile the mesh added or relinked its region tables, labels the regions and
+// ends every change to the mesh.
+func (s *Snapshot) index() {
+	var scratch regionScratch
+	// Components first: an edge names the component of the tile it reaches.
+	for slot := range s.dependencies {
+		if s.dependencies[slot].count == 0 {
+			s.local[slot] = nil
+		} else if s.local[slot] == nil {
+			s.local[slot] = s.localRegions(slot, &scratch)
+			s.dependencies[slot].components = s.local[slot].component
+		}
+	}
+	for slot := range s.dependencies {
+		if local := s.local[slot]; local != nil && s.mesh.OwnsTile(slot) {
+			// The components may be shared with the base snapshot; the edges are not.
+			s.local[slot] = &tileRegions{component: local.component, sides: local.sides, edges: s.regionEdges(slot, &scratch)}
+		}
+	}
+	s.labelRegions()
+	s.mesh.Freeze()
+}
+
+// labelRegions joins every tile's components with the components they link to,
+// across tile borders and authored links alike, and numbers the resulting
+// regions densely from 1 in slot and polygon order. It runs once per snapshot,
+// off the caller's tick, and reads the tiles' small region tables only: no
+// polygon or link of a tile the snapshot shares with its base is visited.
 func (s *Snapshot) labelRegions() {
 	total := uint32(0)
 	for slot := range s.dependencies {
 		s.dependencies[slot].labels = total
-		total += s.dependencies[slot].count
+		if local := s.local[slot]; local != nil {
+			total += uint32(len(local.sides))
+		}
 	}
 	parent := make([]uint32, total)
 	size := make([]uint32, total)
@@ -83,46 +243,21 @@ func (s *Snapshot) labelRegions() {
 		}
 		return x
 	}
-	// flagged resolves a linked reference to its flat index when its polygon
-	// carries flags; links never point outside assembled tiles.
-	flagged := func(ref detour.DtPolyRef) (uint32, bool) {
-		slot := s.mesh.DecodePolyIdTile(ref)
-		if slot >= uint32(len(s.dependencies)) {
-			return 0, false
-		}
-		d := &s.dependencies[slot]
-		i := uint32(ref - d.first)
-		if d.count == 0 || i >= d.count || s.mesh.GetTile(int(slot)).Polys[i].Flags == 0 {
-			return 0, false
-		}
-		return d.labels + i, true
-	}
-	for slot := range s.dependencies {
-		d := &s.dependencies[slot]
-		if d.count == 0 {
+	for slot, local := range s.local {
+		if local == nil {
 			continue
 		}
-		tile := s.mesh.GetTile(slot)
-		for i := uint32(0); i < d.count; i++ {
-			poly := &tile.Polys[i]
-			if poly.Flags == 0 {
+		first := s.dependencies[slot].labels
+		for _, edge := range local.edges {
+			a, b := find(first+uint32(edge.component)), find(s.dependencies[edge.slot].labels+uint32(edge.other))
+			if a == b {
 				continue
 			}
-			for j := poly.FirstLink; j != detour.DT_NULL_LINK; j = tile.Links[j].Next {
-				other, ok := flagged(tile.Links[j].Ref)
-				if !ok {
-					continue
-				}
-				a, b := find(d.labels+i), find(other)
-				if a == b {
-					continue
-				}
-				if size[a] < size[b] {
-					a, b = b, a
-				}
-				parent[b] = a
-				size[a] += size[b]
+			if size[a] < size[b] {
+				a, b = b, a
 			}
+			parent[b] = a
+			size[a] += size[b]
 		}
 	}
 	// Reuse size as the root-to-label table.
@@ -131,23 +266,13 @@ func (s *Snapshot) labelRegions() {
 	}
 	s.regions = make([]uint32, total)
 	next := uint32(0)
-	for slot := range s.dependencies {
-		d := &s.dependencies[slot]
-		if d.count == 0 {
-			continue
+	for i := range s.regions {
+		root := find(uint32(i))
+		if size[root] == 0 {
+			next++
+			size[root] = next
 		}
-		tile := s.mesh.GetTile(slot)
-		for i := uint32(0); i < d.count; i++ {
-			if tile.Polys[i].Flags == 0 {
-				continue
-			}
-			root := find(d.labels + i)
-			if size[root] == 0 {
-				next++
-				size[root] = next
-			}
-			s.regions[d.labels+i] = size[root]
-		}
+		s.regions[i] = size[root]
 	}
 	s.open = make([]bool, next+1)
 	if s.incomplete {
@@ -167,30 +292,23 @@ func (s *Snapshot) markOpenRegions() {
 	z1 := math.Ceil((settings.Bounds.Max.Z - settings.Origin.Z) / width)
 	// Portal sides follow Detour's neighbour order; X/Y are tile grid axes.
 	steps := [8][2]int32{{1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}, {0, -1}, {1, -1}}
-	for slot := range s.dependencies {
-		d := &s.dependencies[slot]
-		if d.count == 0 {
+	for slot, local := range s.local {
+		if local == nil {
 			continue
 		}
-		tile := s.mesh.GetTile(slot)
-		for i := uint32(0); i < d.count; i++ {
-			region := s.regions[d.labels+i]
-			if region == 0 || s.open[region] {
-				continue
-			}
-			poly := &tile.Polys[i]
-			for j := 0; j < int(poly.VertCount); j++ {
-				if poly.Neis[j]&detour.DT_EXT_LINK == 0 {
+		d := &s.dependencies[slot]
+		for component, sides := range local.sides {
+			region := s.regions[d.labels+uint32(component)]
+			for side := 0; side < 8 && !s.open[region]; side++ {
+				if sides&(1<<side) == 0 {
 					continue
 				}
-				step := steps[poly.Neis[j]&7]
-				x, z := float64(tile.Header.X+step[0]), float64(tile.Header.Y+step[1])
-				if x < x0 || x >= x1 || z < z0 || z >= z1 {
+				x, z := d.tile.Key.X+steps[side][0], d.tile.Key.Z+steps[side][1]
+				if float64(x) < x0 || float64(x) >= x1 || float64(z) < z0 || float64(z) >= z1 {
 					continue
 				}
-				if _, loaded := s.tiles[artifact.TileKey{X: tile.Header.X + step[0], Z: tile.Header.Y + step[1]}]; !loaded {
+				if _, loaded := s.tiles[artifact.TileKey{X: x, Z: z}]; !loaded {
 					s.open[region] = true
-					break
 				}
 			}
 		}

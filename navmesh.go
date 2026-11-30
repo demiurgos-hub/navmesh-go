@@ -251,19 +251,32 @@ type RaycastResult struct {
 	Fraction         float64
 }
 
-// Snapshot owns an immutable runtime mesh and all its neighboring links.
+// Snapshot is an immutable runtime mesh with its construction data. A snapshot
+// made by RebuildColumns shares the arrays of unchanged tiles with its base; no
+// snapshot's mesh changes after it is returned.
 type Snapshot struct {
-	identity     *snapshotIdentity
-	mesh         *detour.DtNavMesh
+	identity *snapshotIdentity
+	mesh     *detour.DtNavMesh
+	// bundle holds the metadata and links; source holds the construction tiles
+	// in key order. A tile is immutable and may be shared with other snapshots.
 	bundle       artifact.Bundle
+	source       []*artifact.Tile
 	tiles        map[artifact.TileKey]uint64
 	links        map[uint32]geom.Link
 	dependencies []surfaceTileDependency
 	incomplete   bool
-	// regions labels every polygon with its connected region, 0 for none; open
-	// marks regions that touch unloaded columns. See labelRegions.
+	// local holds each runtime tile's region components by slot, regions the
+	// label of every component, 0 for none, and open the regions that touch
+	// unloaded columns. See labelRegions.
+	local   []*tileRegions
 	regions []uint32
 	open    []bool
+	// What a rebuild needs from the unchanged tiles without visiting them: their
+	// share of the portable limits, the number of loaded columns, and the keys of
+	// the tiles that own off-mesh connections, in tile order.
+	usage   artifact.Usage
+	columns int
+	linked  []artifact.TileKey
 }
 
 // NewSnapshot validates and copies a bundle, assembling every tile privately.
@@ -276,25 +289,45 @@ func NewSnapshot(b artifact.Bundle) (*Snapshot, error) {
 	return assembleSnapshot(b)
 }
 
-// assembleSnapshot takes canonical, validated construction data. Nested arrays
-// must be privately owned or immutable data shared from another snapshot. The
-// runtime mesh and every mutable tile payload are always built independently.
+// assembleSnapshot takes canonical, validated construction data sorted by tile
+// key. Nested arrays must be privately owned or immutable data shared from
+// another snapshot. Every runtime tile is built and linked here.
 func assembleSnapshot(b artifact.Bundle) (*Snapshot, error) {
 	if b.Revision == 0 {
 		b.Revision = 1
 	}
-	s := &Snapshot{identity: &snapshotIdentity{}, bundle: b, mesh: detour.DtAllocNavMesh(), tiles: map[artifact.TileKey]uint64{}, links: map[uint32]geom.Link{}}
+	s := &Snapshot{identity: &snapshotIdentity{}, bundle: b, mesh: detour.DtAllocNavMesh(), tiles: make(map[artifact.TileKey]uint64, len(b.Tiles)), links: linkMap(b.Links)}
 	maxPolys := uint32(1)
-	for _, t := range b.Tiles {
+	for i := range b.Tiles {
+		t := &b.Tiles[i]
 		n := uint32(t.Parameters.PolyCount + t.Parameters.OffMeshConCount)
 		if n > maxPolys {
 			maxPolys = n
 		}
 		s.tiles[t.Key] = t.Revision
+		s.usage = s.usage.Add(artifact.TileUsage(*t))
+		if i == 0 || b.Tiles[i-1].Key.X != t.Key.X || b.Tiles[i-1].Key.Z != t.Key.Z {
+			s.columns++
+		}
+		if !t.Empty && t.Parameters.OffMeshConCount > 0 {
+			s.linked = append(s.linked, t.Key)
+		}
 	}
 	n := len(b.Tiles)
 	if n == 0 {
 		n = 1
+	}
+	// References keep this layout in every snapshot derived from this one, so
+	// polygon indices take every bit the tile slots leave: a tile rebuilt later
+	// may hold more polygons than any does now.
+	if bits := detour.DtIlog2(detour.DtNextPow2(uint32(n))); bits < 22 {
+		room := uint32(1) << (22 - bits)
+		if room > 65536 {
+			room = 65536
+		}
+		if room > maxPolys {
+			maxPolys = room
+		}
 	}
 	width := float32(b.Settings.CellSize * float64(b.Settings.TileSize))
 	status := s.mesh.Init(&detour.DtNavMeshParams{TileWidth: width, TileHeight: width, MaxTiles: uint32(n), MaxPolys: maxPolys})
@@ -302,48 +335,65 @@ func assembleSnapshot(b artifact.Bundle) (*Snapshot, error) {
 		return nil, fmt.Errorf("navmesh: tile/reference capacity exceeded (%#x)", status)
 	}
 	s.dependencies = make([]surfaceTileDependency, n)
-	for _, t := range b.Tiles {
-		if t.Empty {
-			continue
-		}
-		p := t.Parameters
-		var data []byte
-		var size int
-		if !detour.DtCreateNavMeshData(&p, &data, &size) {
-			return nil, fmt.Errorf("navmesh: invalid construction data for %v", t.Key)
-		}
-		if err := detour.ValidateNavMeshData(data); err != nil {
+	s.local = make([]*tileRegions, n)
+	for i := range b.Tiles {
+		if err := s.addTile(&b.Tiles[i]); err != nil {
 			return nil, err
 		}
-		var tileRef detour.DtTileRef
-		if st := s.mesh.AddTile(data, size, detour.DT_TILE_FREE_DATA, 0, &tileRef); detour.DtStatusFailed(st) {
-			return nil, fmt.Errorf("navmesh: add tile %v: %#x", t.Key, st)
-		}
-		slot := s.mesh.DecodePolyIdTile(detour.DtPolyRef(tileRef))
-		tile := s.mesh.GetTile(int(slot))
-		s.dependencies[slot] = surfaceTileDependency{tile: TileRevision{Key: t.Key, Revision: t.Revision}, first: detour.DtPolyRef(tileRef), count: uint32(tile.Header.PolyCount)}
 	}
-	for _, l := range b.Links {
-		s.links[geom.LinkKey(l.ID)] = l
+	s.source = make([]*artifact.Tile, len(b.Tiles))
+	for i := range b.Tiles {
+		s.source[i] = &b.Tiles[i]
 	}
-	tw := b.Settings.CellSize * float64(b.Settings.TileSize)
-	lo, hi := b.Settings.Bounds.Min, b.Settings.Bounds.Max
-	ox, oz := b.Settings.Origin.X, b.Settings.Origin.Z
-	x0, x1 := int64(math.Floor((lo.X-ox)/tw)), int64(math.Ceil((hi.X-ox)/tw))
-	z0, z1 := int64(math.Floor((lo.Z-oz)/tw)), int64(math.Ceil((hi.Z-oz)/tw))
-	if x1-x0 > 1<<20 || z1-z0 > 1<<20 || (x1-x0)*(z1-z0) > int64(len(b.Tiles)) {
-		s.incomplete = true
-	} else {
-		for z := z0; z < z1; z++ {
-			for x := x0; x < x1; x++ {
-				if _, ok := s.tiles[artifact.TileKey{X: int32(x), Z: int32(z)}]; !ok {
-					s.incomplete = true
-				}
-			}
-		}
-	}
-	s.labelRegions()
+	s.bundle.Tiles = nil
+	s.incomplete = s.columns != gridColumns(b.Settings)
+	s.index()
 	return s, nil
+}
+
+// addTile builds and links one runtime tile, which must not be empty space.
+func (s *Snapshot) addTile(t *artifact.Tile) error {
+	if t.Empty {
+		return nil
+	}
+	p := t.Parameters
+	var data []byte
+	var size int
+	if !detour.DtCreateNavMeshData(&p, &data, &size) {
+		return fmt.Errorf("navmesh: invalid construction data for %v", t.Key)
+	}
+	var tileRef detour.DtTileRef
+	if st := s.mesh.AddTile(data, size, detour.DT_TILE_FREE_DATA, 0, &tileRef); detour.DtStatusFailed(st) {
+		// AddTile decodes and validates; this only names what it rejected.
+		if err := detour.ValidateNavMeshData(data); err != nil {
+			return err
+		}
+		return fmt.Errorf("navmesh: add tile %v: %#x", t.Key, st)
+	}
+	slot := s.mesh.DecodePolyIdTile(detour.DtPolyRef(tileRef))
+	tile := s.mesh.GetTile(int(slot))
+	s.dependencies[slot] = surfaceTileDependency{tile: TileRevision{Key: t.Key, Revision: t.Revision}, first: detour.DtPolyRef(tileRef), count: uint32(tile.Header.PolyCount)}
+	return nil
+}
+
+func linkMap(links []geom.Link) map[uint32]geom.Link {
+	m := make(map[uint32]geom.Link, len(links))
+	for _, l := range links {
+		m[geom.LinkKey(l.ID)] = l
+	}
+	return m
+}
+
+// gridColumns is the number of tile columns the configured bounds cover. Valid
+// tiles lie inside them, so a snapshot with fewer loaded columns is incomplete.
+func gridColumns(s artifact.Settings) int {
+	tw := s.CellSize * float64(s.TileSize)
+	x0, x1 := math.Floor((s.Bounds.Min.X-s.Origin.X)/tw), math.Ceil((s.Bounds.Max.X-s.Origin.X)/tw)
+	z0, z1 := math.Floor((s.Bounds.Min.Z-s.Origin.Z)/tw), math.Ceil((s.Bounds.Max.Z-s.Origin.Z)/tw)
+	if total := (x1 - x0) * (z1 - z0); total >= 0 && total <= 1<<20 {
+		return int(total)
+	}
+	return -1
 }
 
 // Revision returns the committed revision of this snapshot.
@@ -358,7 +408,20 @@ func (s *Snapshot) Revision() uint64 {
 func (s *Snapshot) Profile() geom.Profile { return s.bundle.Profile }
 
 // Bundle returns an independent copy suitable for persistence or a new build.
-func (s *Snapshot) Bundle() (artifact.Bundle, error) { return s.bundle.Clone() }
+func (s *Snapshot) Bundle() (artifact.Bundle, error) { return s.construction().Clone() }
+
+// construction returns the bundle with its tile list; the tiles' arrays remain
+// the snapshot's.
+func (s *Snapshot) construction() artifact.Bundle {
+	b := s.bundle
+	if s.source != nil {
+		b.Tiles = make([]artifact.Tile, len(s.source))
+		for i, tile := range s.source {
+			b.Tiles[i] = *tile
+		}
+	}
+	return b
+}
 
 // NewQuery creates an exclusive query for an immutable snapshot. Result arrays
 // and search scratch are allocated lazily within l's bounds and reused by

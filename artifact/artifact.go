@@ -462,11 +462,7 @@ func (b Bundle) Validate() error {
 	if _, err := (geom.Scene{Links: b.Links}).Resolve(geom.Vec3{}, false); err != nil {
 		return err
 	}
-	linkByKey := map[uint32]geom.Link{}
-	usedLinks := map[uint32]bool{}
-	for _, l := range b.Links {
-		linkByKey[geom.LinkKey(l.ID)] = l
-	}
+	links := b.linkOwners()
 	for _, t := range b.Tiles {
 		if keys[t.Key] || t.Key.Layer < 0 {
 			return errors.New("artifact: duplicate/invalid tile key")
@@ -498,29 +494,8 @@ func (b Bundle) Validate() error {
 			if p.Cs != float32(s.CellSize) || p.Ch != float32(s.CellHeight) || p.WalkableHeight != float32(b.Profile.Height) || p.WalkableRadius != float32(b.Profile.Radius) || p.WalkableClimb != float32(b.Profile.MaxClimb) {
 				return errors.New("artifact: mixed tile/profile settings")
 			}
-			for i, key := range p.OffMeshConUserID {
-				l, ok := linkByKey[key]
-				if !ok || l.Disabled || l.Flags != p.OffMeshConFlags[i] || l.Area != p.OffMeshConAreas[i] || float32(l.Radius) != p.OffMeshConRad[i] {
-					return errors.New("artifact: off-mesh link metadata mismatch")
-				}
-				eligible := len(l.Profiles) == 0
-				for _, profile := range l.Profiles {
-					eligible = eligible || profile == b.Profile.ID
-				}
-				tw := s.CellSize * float64(s.TileSize)
-				if !eligible || usedLinks[key] || math.Floor((l.Start.X-s.Origin.X)/tw) != float64(t.Key.X) || math.Floor((l.Start.Z-s.Origin.Z)/tw) != float64(t.Key.Z) {
-					return errors.New("artifact: duplicate, ineligible or wrongly owned off-mesh link")
-				}
-				usedLinks[key] = true
-				expected := [6]float32{float32(l.Start.X - s.Origin.X), float32(l.Start.Y - s.Origin.Y), float32(l.Start.Z - s.Origin.Z), float32(l.End.X - s.Origin.X), float32(l.End.Y - s.Origin.Y), float32(l.End.Z - s.Origin.Z)}
-				for j, v := range expected {
-					if p.OffMeshConVerts[i*6+j] != v {
-						return errors.New("artifact: off-mesh endpoint metadata mismatch")
-					}
-				}
-				if (p.OffMeshConDir[i] != 0) != l.Bidirectional {
-					return errors.New("artifact: off-mesh direction mismatch")
-				}
+			if err := links.tile(t); err != nil {
+				return err
 			}
 		}
 		for _, l := range t.Layers {
@@ -544,6 +519,71 @@ func (b Bundle) Validate() error {
 	}
 	return nil
 }
+
+// linkOwners checks tiles' off-mesh connections against a bundle's link list
+// and that each link is owned by at most one of the tiles it is given.
+type linkOwners struct {
+	settings Settings
+	profile  geom.Profile
+	byKey    map[uint32]geom.Link
+	used     map[uint32]bool
+}
+
+func (b Bundle) linkOwners() *linkOwners {
+	c := &linkOwners{settings: b.Settings, profile: b.Profile, byKey: make(map[uint32]geom.Link, len(b.Links)), used: map[uint32]bool{}}
+	for _, l := range b.Links {
+		c.byKey[geom.LinkKey(l.ID)] = l
+	}
+	return c
+}
+
+func (c *linkOwners) tile(t Tile) error {
+	s, p := c.settings, t.Parameters
+	for i, key := range p.OffMeshConUserID {
+		l, ok := c.byKey[key]
+		if !ok || l.Disabled || l.Flags != p.OffMeshConFlags[i] || l.Area != p.OffMeshConAreas[i] || float32(l.Radius) != p.OffMeshConRad[i] {
+			return errors.New("artifact: off-mesh link metadata mismatch")
+		}
+		eligible := len(l.Profiles) == 0
+		for _, profile := range l.Profiles {
+			eligible = eligible || profile == c.profile.ID
+		}
+		tw := s.CellSize * float64(s.TileSize)
+		if !eligible || c.used[key] || math.Floor((l.Start.X-s.Origin.X)/tw) != float64(t.Key.X) || math.Floor((l.Start.Z-s.Origin.Z)/tw) != float64(t.Key.Z) {
+			return errors.New("artifact: duplicate, ineligible or wrongly owned off-mesh link")
+		}
+		c.used[key] = true
+		expected := [6]float32{float32(l.Start.X - s.Origin.X), float32(l.Start.Y - s.Origin.Y), float32(l.Start.Z - s.Origin.Z), float32(l.End.X - s.Origin.X), float32(l.End.Y - s.Origin.Y), float32(l.End.Z - s.Origin.Z)}
+		for j, v := range expected {
+			if p.OffMeshConVerts[i*6+j] != v {
+				return errors.New("artifact: off-mesh endpoint metadata mismatch")
+			}
+		}
+		if (p.OffMeshConDir[i] != 0) != l.Bidirectional {
+			return errors.New("artifact: off-mesh direction mismatch")
+		}
+	}
+	return nil
+}
+
+// ValidateTileLinks checks the off-mesh connections of tiles that are otherwise
+// known to be valid for this bundle's settings and profile: each must match
+// this bundle's link list, and no link may be owned by two of the tiles. It is
+// the part of Validate that an unchanged tile can fail when the links change,
+// so a merge of validated tiles checks only the tiles that own connections.
+func (b Bundle) ValidateTileLinks(tiles []Tile) error {
+	links := b.linkOwners()
+	for _, t := range tiles {
+		if t.Empty {
+			continue
+		}
+		if err := links.tile(t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func positive(v float64) bool    { return v > 0 && !math.IsInf(v, 0) && !math.IsNaN(v) }
 func nonnegative(v float64) bool { return v == 0 || positive(v) }
 func validateMesh(p detour.DtNavMeshCreateParams) error {

@@ -53,9 +53,10 @@ func snapshotBytes(t *testing.T, s *Snapshot) []byte {
 	return data
 }
 
-func TestRebuildColumnsCanonicalOwnershipAndIndependentRuntime(t *testing.T) {
+func TestRebuildColumnsSharesUnchangedTilesAndOwnsWhatItWrites(t *testing.T) {
 	base, update, key := columnUpdateFixture(t)
 	before := snapshotBytes(t, base)
+	runtimeBefore := snapshotGraph(base)
 	full, err := base.Bundle()
 	if err != nil {
 		t.Fatal(err)
@@ -81,11 +82,11 @@ func TestRebuildColumnsCanonicalOwnershipAndIndependentRuntime(t *testing.T) {
 		t.Fatal("shared construction differs from full-copy canonical baseline")
 	}
 	shared := 0
-	for _, tile := range next.bundle.Tiles {
+	for _, tile := range next.source {
 		if tile.Empty || tile.Key.X == key.X && tile.Key.Z == key.Z {
 			continue
 		}
-		for _, old := range base.bundle.Tiles {
+		for _, old := range base.source {
 			if tile.Key != old.Key {
 				continue
 			}
@@ -103,18 +104,39 @@ func TestRebuildColumnsCanonicalOwnershipAndIndependentRuntime(t *testing.T) {
 	if shared == 0 || next.mesh == base.mesh || next.identity == base.identity {
 		t.Fatal("fixture did not share construction with independent runtime identity")
 	}
-	for i := 0; i < int(next.mesh.GetMaxTiles()); i++ {
-		tile := next.mesh.GetTile(i)
-		if len(tile.Data) == 0 {
+	// Unchanged runtime tiles keep their slot and fixed arrays; the replaced
+	// column is built anew, and a relinked neighbour owns its link state.
+	kept, relinked := 0, 0
+	for i := 0; i < int(base.mesh.GetMaxTiles()); i++ {
+		old, tile := base.mesh.GetTile(i), next.mesh.GetTile(i)
+		if old.Header == nil {
 			continue
 		}
-		for j := 0; j < int(base.mesh.GetMaxTiles()); j++ {
-			old := base.mesh.GetTile(j)
-			if len(old.Data) > 0 && &tile.Data[0] == &old.Data[0] {
-				t.Fatal("runtime tile payload is shared")
+		if old.Header.X == key.X && old.Header.Y == key.Z {
+			if tile.Header == old.Header || tile.Salt == old.Salt || next.mesh.IsValidPolyRef(base.mesh.GetPolyRefBase(old)) {
+				t.Fatal("the replaced runtime tile or a reference into it survived")
 			}
+			continue
+		}
+		if tile.Header != old.Header || &tile.Data[0] != &old.Data[0] || &tile.DetailTris[0] != &old.DetailTris[0] || next.mesh.GetPolyRefBase(tile) != base.mesh.GetPolyRefBase(old) {
+			t.Fatal("an unchanged runtime tile was rebuilt or moved")
+		}
+		if next.mesh.OwnsTile(i) != (&tile.Links[0] != &old.Links[0]) || next.mesh.OwnsTile(i) != (&tile.Polys[0] != &old.Polys[0]) {
+			t.Fatal("link state ownership does not follow what the rebuild relinked")
+		}
+		if next.mesh.OwnsTile(i) {
+			relinked++
+		} else {
+			kept++
 		}
 	}
+	if kept == 0 || relinked == 0 || !next.mesh.Frozen() || !base.mesh.Frozen() {
+		t.Fatalf("fixture kept %d and relinked %d runtime tiles", kept, relinked)
+	}
+	if !reflect.DeepEqual(runtimeBefore, snapshotGraph(base)) {
+		t.Fatal("the rebuild changed its base's runtime mesh")
+	}
+	requireSameNavigation(t, "one column", next, baseline)
 	mutateUpdateSlices(reflect.ValueOf(&update).Elem(), false)
 	exported, err := next.Bundle()
 	if err != nil {

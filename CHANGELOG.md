@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- `Snapshot.RebuildColumns` costs what the replaced columns and their
+  neighbours cost, plus one small table entry per tile, instead of assembling
+  every tile again. The new snapshot shares each unchanged runtime tile with
+  its base and relinks only the tiles around the replaced ones, on private
+  copies of their link state. Unchanged tiles keep their polygon references; a
+  reference into a replaced tile never resolves in the new snapshot. Of the
+  merged bundle it checks the portable limits and the link metadata of tiles
+  owning off-mesh connections, which is what tiles valid in the base can
+  break. A rebuilt snapshot has the polygons, links and regions of one
+  assembled from scratch; the order of links inside a polygon follows the
+  order of changes, so a search may break an exact tie in cost differently.
+  `detour.DtNavMesh` gains `Derive`, `Freeze`, `Frozen` and `OwnsTile`; a
+  snapshot's mesh is frozen. `RemoveTile` now returns the end vertex of an
+  off-mesh connection that landed in the removed tile to its authored position.
+  `artifact` gains `Usage`, `TileUsage`, `Bundle.MetadataUsage` and
+  `Bundle.ValidateTileLinks`.
+
+- A snapshot's reference layout gives polygon indices every bit its tile slots
+  leave, so a tile rebuilt later may hold more polygons than any tile did when
+  the snapshot was assembled. Polygon reference values differ from earlier
+  releases; they were never persistent.
+
+- Region labelling has two levels: polygons are grouped per tile when the tile
+  is built, and each snapshot joins those groups across tile borders. The
+  per-snapshot pass no longer reads polygons, and `PathPossible` is unchanged.
+
 - A build can use several processors. `bake.Config.Workers` is the number of
   goroutines `BuildTiles` bakes tiles on and `bake.PrepareSourceConcurrent` /
   `geom.Scene.PrepareConcurrent` resolve placements on; all are joined before

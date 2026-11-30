@@ -7,7 +7,7 @@ func (m *DtNavMesh) ReplaceTile(data []byte, dataSize int, flags DtTileFlags, re
 	if result != nil {
 		*result = 0
 	}
-	if m == nil || dataSize != len(data) {
+	if m == nil || m.m_frozen || dataSize != len(data) {
 		return DT_FAILURE | DT_INVALID_PARAM
 	}
 	t, err := DecodeNavMeshData(data)

@@ -113,6 +113,17 @@ func cloneLimits(b Bundle) error {
 
 func cloneLimitsWith(b Bundle, l Limits) error {
 	c := cloneBudget{bytes: l.MaxBytes, elements: l.MaxElements}
+	c.header(b)
+	c.count(len(b.Tiles), l.MaxTiles)
+	for _, tile := range b.Tiles {
+		c.tile(tile)
+	}
+	c.count(len(b.Links), l.MaxElements)
+	c.links(b)
+	return c.err
+}
+
+func (c *cloneBudget) header(b Bundle) {
 	c.add(8 + 8 + 32)
 	c.str(UpstreamRevision)
 	c.str(ProducerVersion)
@@ -125,35 +136,38 @@ func cloneLimitsWith(b Bundle, l Limits) error {
 	c.add(32)
 	c.add(129)
 	c.str(b.Settings.Partition)
-	c.count(len(b.Tiles), l.MaxTiles)
-	for _, tile := range b.Tiles {
-		c.add(21)
-		if !tile.Empty {
-			p := tile.Parameters
-			c.add(85)
-			c.sequence(len(p.Verts), 2)
-			c.sequence(len(p.Polys), 2)
-			c.sequence(len(p.PolyFlags), 2)
-			c.sequence(len(p.PolyAreas), 1)
-			c.sequence(len(p.DetailMeshes), 4)
-			c.sequence(len(p.DetailVerts), 4)
-			c.sequence(len(p.DetailTris), 1)
-			c.sequence(len(p.OffMeshConVerts), 4)
-			c.sequence(len(p.OffMeshConRad), 4)
-			c.sequence(len(p.OffMeshConFlags), 2)
-			c.sequence(len(p.OffMeshConAreas), 1)
-			c.sequence(len(p.OffMeshConDir), 1)
-			c.sequence(len(p.OffMeshConUserID), 4)
-		}
-		c.count(len(tile.Layers), 256)
-		for _, layer := range tile.Layers {
-			c.add(64)
-			c.sequence(len(layer.Heights), 1)
-			c.sequence(len(layer.Areas), 1)
-			c.sequence(len(layer.Connections), 1)
-		}
+}
+
+func (c *cloneBudget) tile(tile Tile) {
+	c.add(21)
+	if !tile.Empty {
+		p := tile.Parameters
+		c.add(85)
+		c.sequence(len(p.Verts), 2)
+		c.sequence(len(p.Polys), 2)
+		c.sequence(len(p.PolyFlags), 2)
+		c.sequence(len(p.PolyAreas), 1)
+		c.sequence(len(p.DetailMeshes), 4)
+		c.sequence(len(p.DetailVerts), 4)
+		c.sequence(len(p.DetailTris), 1)
+		c.sequence(len(p.OffMeshConVerts), 4)
+		c.sequence(len(p.OffMeshConRad), 4)
+		c.sequence(len(p.OffMeshConFlags), 2)
+		c.sequence(len(p.OffMeshConAreas), 1)
+		c.sequence(len(p.OffMeshConDir), 1)
+		c.sequence(len(p.OffMeshConUserID), 4)
 	}
-	c.count(len(b.Links), l.MaxElements)
+	c.count(len(tile.Layers), 256)
+	for _, layer := range tile.Layers {
+		c.add(64)
+		c.sequence(len(layer.Heights), 1)
+		c.sequence(len(layer.Areas), 1)
+		c.sequence(len(layer.Connections), 1)
+	}
+}
+
+// links accounts for the link list after its own count.
+func (c *cloneBudget) links(b Bundle) {
 	for _, link := range b.Links {
 		c.str(link.ID)
 		c.add(69)
@@ -163,5 +177,47 @@ func cloneLimitsWith(b Bundle, l Limits) error {
 			c.str(p)
 		}
 	}
-	return c.err
+}
+
+// Usage is a share of the portable byte and element limits, counted as
+// ValidatePortable counts them.
+type Usage struct{ Bytes, Elements uint64 }
+
+// Add returns the sum of two shares.
+func (u Usage) Add(v Usage) Usage { return Usage{u.Bytes + v.Bytes, u.Elements + v.Elements} }
+
+// Sub returns u without a share it contains.
+func (u Usage) Sub(v Usage) Usage { return Usage{u.Bytes - v.Bytes, u.Elements - v.Elements} }
+
+// Within checks a whole bundle's usage and tile count against limits, with the
+// errors ValidatePortable reports.
+func (u Usage) Within(l Limits, tiles int) error {
+	if uint64(tiles) > l.MaxTiles || u.Elements > l.MaxElements {
+		return errors.New("artifact: collection limit exceeded")
+	}
+	if u.Bytes > l.MaxBytes {
+		return errors.New("artifact: invalid bundle size")
+	}
+	return nil
+}
+
+// TileUsage returns what one tile adds to a bundle's usage. A bundle's usage is
+// MetadataUsage plus the usage of each of its tiles, so the usage of a merge
+// follows from the tiles that changed.
+func TileUsage(tile Tile) Usage {
+	c := cloneBudget{bytes: math.MaxUint64, elements: math.MaxUint64}
+	c.elements-- // The tile's place in the tile list.
+	c.tile(tile)
+	return Usage{math.MaxUint64 - c.bytes, math.MaxUint64 - c.elements}
+}
+
+// MetadataUsage returns the usage of everything but the tiles: the header, the
+// settings and the link list.
+func (b Bundle) MetadataUsage() Usage {
+	c := cloneBudget{bytes: math.MaxUint64, elements: math.MaxUint64}
+	c.header(b)
+	c.add(4) // The tile count.
+	c.count(len(b.Links), math.MaxUint32)
+	c.links(b)
+	return Usage{math.MaxUint64 - c.bytes, math.MaxUint64 - c.elements}
 }

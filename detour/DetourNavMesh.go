@@ -305,6 +305,12 @@ type DtNavMesh struct {
 	m_saltBits uint32 ///< Number of salt bits in the tile ID.
 	m_tileBits uint32 ///< Number of tile bits in the tile ID.
 	m_polyBits uint32 ///< Number of poly bits in the tile ID.
+
+	// See tile_derive.go. m_frozen refuses every later change. m_owned is nil for
+	// a mesh that owns all its tile arrays; a derived mesh marks the slots whose
+	// link state it may write.
+	m_frozen bool
+	m_owned  []bool
 }
 
 /// @{

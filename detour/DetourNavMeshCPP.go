@@ -175,6 +175,10 @@ func (this *DtNavMesh) destructor() {
 // /  @param[in]	params		Initialization parameters.
 // / @return The status flags for the operation.
 func (this *DtNavMesh) Init(params *DtNavMeshParams) DtStatus {
+	if this.m_frozen {
+		return DT_FAILURE | DT_INVALID_PARAM
+	}
+	this.m_owned = nil
 	if params == nil || !finite3(params.Orig[:]) || !finite(params.TileWidth) || !finite(params.TileHeight) || params.TileWidth <= 0 || params.TileHeight <= 0 || params.MaxTiles == 0 || params.MaxPolys == 0 || params.MaxTiles > 1<<20 || params.MaxPolys > 65536 {
 		return DT_FAILURE | DT_INVALID_PARAM
 	}
@@ -330,6 +334,12 @@ func (this *DtNavMesh) unconnectLinks(tile, target *DtMeshTile) {
 		pj := DT_NULL_LINK
 		for j != DT_NULL_LINK {
 			if this.DecodePolyIdTile(tile.Links[j].Ref) == targetNum {
+				// A connection landing in the target was snapped onto it; without
+				// its landing the end vertex is the authored one again.
+				if tile.Links[j].Edge == 1 && poly.GetType() == DT_POLYTYPE_OFFMESH_CONNECTION {
+					con := &tile.OffMeshCons[i-int(tile.Header.OffMeshBase)]
+					DtVcopy(tile.Verts[int(poly.Verts[1])*3:], con.Pos[3:])
+				}
 				// Remove link.
 				nj := tile.Links[j].Next
 				if pj == DT_NULL_LINK {
@@ -830,7 +840,7 @@ func (this *DtNavMesh) AddTile(data []byte, dataSize int, flags DtTileFlags,
 	if result != nil {
 		*result = 0
 	}
-	if this == nil || this.m_maxTiles <= 0 || dataSize != len(data) {
+	if this == nil || this.m_frozen || this.m_maxTiles <= 0 || dataSize != len(data) {
 		return DT_FAILURE | DT_INVALID_PARAM
 	}
 	decoded, err := DecodeNavMeshData(data)
@@ -919,6 +929,7 @@ func (this *DtNavMesh) AddTile(data []byte, dataSize int, flags DtTileFlags,
 	tile.Data = decoded.Data
 	tile.DataSize = decoded.DataSize
 	tile.Flags = flags
+	this.adopt(tile)
 
 	this.connectIntLinks(tile)
 
@@ -937,6 +948,7 @@ func (this *DtNavMesh) AddTile(data []byte, dataSize int, flags DtTileFlags,
 		if neis[j] == tile {
 			continue
 		}
+		this.own(neis[j])
 		this.connectExtLinks(tile, neis[j], -1)
 		this.connectExtLinks(neis[j], tile, -1)
 		this.connectExtOffMeshLinks(tile, neis[j], -1)
@@ -947,6 +959,7 @@ func (this *DtNavMesh) AddTile(data []byte, dataSize int, flags DtTileFlags,
 	for i := 0; i < 8; i++ {
 		nneis = this.GetNeighbourTilesAt(header.X, header.Y, i, neis[:], MAX_NEIS)
 		for j := 0; j < nneis; j++ {
+			this.own(neis[j])
 			this.connectExtLinks(tile, neis[j], i)
 			this.connectExtLinks(neis[j], tile, DtOppositeTile(i))
 			this.connectExtOffMeshLinks(tile, neis[j], i)
@@ -1186,7 +1199,7 @@ func (this *DtNavMesh) IsValidPolyRef(ref DtPolyRef) bool {
 // / This function returns the data for the tile so that, if desired,
 // / it can be added back to the navigation mesh at a later point.
 func (this *DtNavMesh) RemoveTile(ref DtTileRef, data *[]byte, dataSize *int) DtStatus {
-	if ref == 0 {
+	if ref == 0 || this.m_frozen {
 		return DT_FAILURE | DT_INVALID_PARAM
 	}
 	tileIndex := this.DecodePolyIdTile((DtPolyRef)(ref))
@@ -1226,6 +1239,7 @@ func (this *DtNavMesh) RemoveTile(ref DtTileRef, data *[]byte, dataSize *int) Dt
 		if neis[j] == tile {
 			continue
 		}
+		this.own(neis[j])
 		this.unconnectLinks(neis[j], tile)
 	}
 
@@ -1233,6 +1247,7 @@ func (this *DtNavMesh) RemoveTile(ref DtTileRef, data *[]byte, dataSize *int) Dt
 	for i := 0; i < 8; i++ {
 		nneis = this.GetNeighbourTilesAt(tile.Header.X, tile.Header.Y, i, neis[:], MAX_NEIS)
 		for j := 0; j < nneis; j++ {
+			this.own(neis[j])
 			this.unconnectLinks(neis[j], tile)
 		}
 	}
@@ -1402,7 +1417,7 @@ func (this *DtNavMesh) StoreTileState(tile *DtMeshTile, data []byte, maxDataSize
 // / @see #storeTileState
 func (this *DtNavMesh) RestoreTileState(tile *DtMeshTile, data []byte, maxDataSize int) DtStatus {
 	size := this.GetTileStateSize(tile)
-	if size == 0 || maxDataSize < 0 || maxDataSize > len(data) || this.GetTileRef(tile) == 0 {
+	if this.m_frozen || size == 0 || maxDataSize < 0 || maxDataSize > len(data) || this.GetTileRef(tile) == 0 {
 		return DT_FAILURE | DT_INVALID_PARAM
 	}
 	if maxDataSize < size {
@@ -1531,7 +1546,7 @@ func (this *DtNavMesh) GetOffMeshConnectionByRef(ref DtPolyRef) *DtOffMeshConnec
 // /  @param[in]	flags	The new flags for the polygon.
 // / @return The status flags for the operation.
 func (this *DtNavMesh) SetPolyFlags(ref DtPolyRef, flags uint16) DtStatus {
-	if ref == 0 {
+	if ref == 0 || this.m_frozen {
 		return DT_FAILURE
 	}
 	var salt, it, ip uint32
@@ -1586,7 +1601,7 @@ func (this *DtNavMesh) GetPolyFlags(ref DtPolyRef, resultFlags *uint16) DtStatus
 // /  @param[in]	area	The new area id for the polygon. [Limit: < #DT_MAX_AREAS]
 // / @return The status flags for the operation.
 func (this *DtNavMesh) SetPolyArea(ref DtPolyRef, area uint8) DtStatus {
-	if ref == 0 {
+	if ref == 0 || this.m_frozen {
 		return DT_FAILURE
 	}
 	var salt, it, ip uint32

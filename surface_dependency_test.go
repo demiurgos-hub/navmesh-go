@@ -190,6 +190,21 @@ func TestSurfaceDependencyCacheAcrossMovementAndRebuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	inspectDependencySnapshot(t, next)
+	// A rebuild keeps the surviving tiles in their slots, references included.
+	kept := transferQuery(t, next, Limits{}).RebaseUnchangedPath(context.Background(), path.Path, start, start.position, .01, Filter{})
+	if kept.Code != Complete || kept.Path == nil || kept.Surface.ref != start.ref {
+		t.Fatal("a rebuild moved an unchanged tile", kept.Status)
+	}
+	compareSurfaceDependency(t, kept.Surface)
+	// The same bundle assembled from scratch packs its tiles into other slots.
+	reduced, err := next.Bundle()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next, err = NewSnapshot(reduced); err != nil {
+		t.Fatal(err)
+	}
+	inspectDependencySnapshot(t, next)
 	q := transferQuery(t, next, Limits{})
 	transferred := q.RebaseUnchangedPath(context.Background(), path.Path, start, start.position, .01, Filter{})
 	if transferred.Code != Complete || transferred.Path == nil {

@@ -85,18 +85,47 @@ quarantine information per token and checks locations, paths, full segments and
 traversal bounds against padded dirty columns across every vertical layer.
 
 The host calls `Prepare` off-thread. It captures source/settings revisions,
-rebakes complete dirty columns, shares unchanged immutable construction arrays,
-and assembles an entirely new runtime mesh. Neighbor adjacency is never shared
-between snapshots. `Commit` checks the captured desired/base revisions and
-publishes the prepared pointer under a short lock. Failure, cancellation or
-supersession preserves the old snapshot and pending desired state.
+rebakes complete dirty columns and derives the next snapshot from the current
+one with `Snapshot.RebuildColumns`. `Commit` checks the captured desired/base
+revisions and publishes the prepared pointer under a short lock. Failure,
+cancellation or supersession preserves the old snapshot and pending desired
+state.
 
 `Snapshot.RebuildColumns` accepts complete current metadata and caller-owned
 replacement tiles for explicit whole columns. It copies replacement inputs,
-removes every old layer in those columns, applies unloaded columns, and validates
-the full merged bundle with the normal portable byte/tile/element limits before
-runtime assembly. World, profile and settings must match the base. Shared
-construction arrays retain no old snapshot or mutable runtime tile data;
+removes every old layer in those columns and applies unloaded columns. Its cost
+follows the replaced columns and their neighbours, plus one small table entry
+per tile; it does not build, validate or relink an unchanged tile. World,
+profile and settings must match the base.
+
+The new snapshot shares every unchanged tile with its base as immutable data:
+the construction arrays and the runtime tile's vertices, detail mesh, bounding
+volume tree and encoded data. Link state is the exception. A tile next to a
+replaced one is relinked, so the new snapshot holds private copies of that
+tile's polygon array (it carries the first-link indices) and link array, and of
+its vertices if it owns off-mesh connections, whose end vertex is snapped onto
+the tile it lands in. No snapshot's runtime mesh changes after the snapshot is
+returned: `detour.DtNavMesh.Freeze` makes `AddTile`, `RemoveTile`,
+`ReplaceTile`, `SetPolyFlags`, `SetPolyArea` and `RestoreTileState` fail, and
+`Derive`, which starts the next mesh, accepts only a frozen one. Never write a
+runtime tile's arrays directly.
+
+Unchanged tiles keep their slots and salts, so their polygon references mean
+the same in both snapshots, although a `Surface` still belongs to one snapshot.
+A replaced slot advances its salt: no reference into a replaced tile resolves
+in the new snapshot. The reference layout (slot, polygon and salt bits) is
+fixed when `NewSnapshot` assembles a mesh, with every bit the slots leave given
+to polygon indices. A change the layout cannot address, such as more tiles
+than its slots, makes `RebuildColumns` assemble every tile again as
+`NewSnapshot` does; the result is the same, only slower for that change.
+
+A rebuilt snapshot has the polygons, links and regions of a snapshot assembled
+from scratch from its bundle. The order of links inside one polygon follows
+the order of changes, so a search may break an exact tie in cost differently.
+
+Of the merged bundle, `RebuildColumns` checks the portable byte/tile/element
+limits, from totals kept per snapshot, and the link metadata of every tile that
+owns an off-mesh connection; the update is validated like a bundle of its own.
 `Snapshot.Bundle` still returns a fully independent deep copy. Keep the base
 lease until rebuilding returns, and never expose construction arrays for mutation.
 Direct callers supply trustworthy snapshot and tile revisions when geometry changes;
@@ -111,8 +140,12 @@ identity and cannot be persisted or silently used with another snapshot.
 
 Each snapshot labels its connected regions during assembly, so `NewSnapshot`
 and `RebuildColumns` pay for the labelling on the caller's thread and queries
-never do. The labels belong to the immutable snapshot: about four bytes per
-polygon, kept for every retained generation and freed with it.
+never do. Labelling has two levels. A runtime tile's polygons are grouped into
+components by the links inside the tile when the tile is built, and snapshots
+share that grouping with the tile. Each snapshot then joins the components
+across tile borders and authored links, without reading a polygon of a tile it
+did not relink. The per-snapshot labels take four bytes per component, kept for
+every retained generation and freed with it.
 
 Query scratch grows lazily within configured limits. Full search pools are not
 created by projection or ordinary local following. A host should discard the

@@ -109,8 +109,9 @@ unknown fields and writes a completed bundle through a temporary file.
 5. For world changes, use `dynamic.World.Apply`, call `Prepare` on a host-owned
    worker, then `Commit` on the publication thread. `Apply` costs time in
    proportion to the changed objects, not to the scene. Preparation rebuilds
-   dirty columns and assembles an independent snapshot. Readers never observe
-   tile mutation. `dynamic.Adopt` starts a world from a persisted bundle without
+   dirty columns and derives the next snapshot from the current one: unchanged
+   tiles are shared, and only the rebuilt tiles and their neighbours are linked
+   again. Readers never observe tile mutation. `dynamic.Adopt` starts a world from a persisted bundle without
    baking or resolving its source; `World.VerifySource` optionally checks that
    bundle against freshly resolved geometry. Superseded candidates cannot commit. Retain managed snapshots with
    `Acquire`/`Release`; old handles remain tied to their originating snapshot.
@@ -161,8 +162,12 @@ triangulation. Invalid grid values and oversized checkpoint envelopes fail
 before publication, and restoring unloaded columns preserves the saved revision.
 
 Snapshot publication trades extra memory and private assembly time for reader
-safety. Budget baking and query work independently; measure retained generations,
-peak memory and tail latency on deployment workloads. There are no published
+safety. A rebuilt snapshot adds its replaced tiles, the link state of their
+neighbours and one small table entry per tile to what its base already holds.
+Budget baking and query work independently; measure retained generations,
+peak memory and tail latency on deployment workloads. `BenchmarkNewSnapshot`,
+`BenchmarkRebuildColumns` and `BenchmarkLabelRegions` run on the encoded bundle
+file named by `NAVMESH_BENCH_BUNDLE`, or on the generated terrain world. There are no published
 agent/world capacity guarantees.
 
 ## Development and validation

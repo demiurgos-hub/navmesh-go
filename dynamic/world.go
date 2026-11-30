@@ -379,9 +379,11 @@ func (c *Candidate) Revision() uint64 {
 	return c.revision
 }
 
-// Prepare rebuilds affected tiles and assembles a completely independent mesh.
-// It does not publish. At most three managed generations including staging are
-// permitted; old leased snapshots are never modified or freed by publication.
+// Prepare rebuilds affected tiles and derives the next snapshot from the current
+// one, which it never changes: the candidate shares the unchanged tiles and
+// holds its own copy of everything it relinks. It does not publish. At most
+// three managed generations including staging are permitted; old leased
+// snapshots are never modified or freed by publication.
 func (w *World) Prepare(ctx context.Context) (*Candidate, error) {
 	w.mu.Lock()
 	if w.building || w.prepared != nil {
