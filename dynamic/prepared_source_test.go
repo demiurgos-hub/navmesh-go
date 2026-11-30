@@ -20,7 +20,15 @@ func TestPreparedSourceCaptureReusedAcrossPreparationAndStreaming(t *testing.T) 
 		t.Fatal(err)
 	}
 	initial := w.geometry
-	if initial == nil || initial.SourceFingerprint() != w.source.fingerprint || initial.ResolvedFingerprint() != w.source.resolvedFingerprint {
+	desiredFingerprint := func() string {
+		desired, _, _ := w.Desired()
+		fingerprint, err := desired.Fingerprint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fingerprint
+	}
+	if published, err := w.Snapshot().Bundle(); initial == nil || err != nil || initial.SourceFingerprint() != desiredFingerprint() || initial.ResolvedFingerprint() != published.ResolvedFingerprint {
 		t.Fatal("initial source metadata has no matching prepared capture")
 	}
 	if _, err := w.Apply(Changes{}); err != nil || w.geometry != initial {
@@ -39,7 +47,7 @@ func TestPreparedSourceCaptureReusedAcrossPreparationAndStreaming(t *testing.T) 
 		t.Fatal(err)
 	}
 	accepted := w.geometry
-	if accepted == initial || accepted.TriangleCount() >= initial.TriangleCount() || accepted.SourceFingerprint() != w.source.fingerprint {
+	if accepted == initial || accepted.TriangleCount() >= initial.TriangleCount() || accepted.SourceFingerprint() != desiredFingerprint() {
 		t.Fatal("edit did not install one coherent new prepared capture")
 	}
 	invalid := testworld.Plane("invalid", geom.Vec3{}, geom.Vec3{X: 1, Z: 1})

@@ -366,3 +366,61 @@ func TestPreparedRepeatedInstancesMatchFlatBake(t *testing.T) {
 		t.Fatal("instanced diagnostics changed")
 	}
 }
+
+func TestUpdatedSourceMatchesIndependentBuild(t *testing.T) {
+	for _, strict := range []bool{false, true} {
+		for _, adopted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("strict=%v/adopted=%v", strict, adopted), func(t *testing.T) {
+				scene, cfg := preparedFixture(!strict)
+				cfg.Strict = strict
+				source, err := PrepareSource(scene, cfg.Settings.Origin, cfg.Strict)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if adopted {
+					if source, err = PrepareAdoptedSource(scene, cfg.Settings.Origin, cfg.Strict, source.ResolvedFingerprint()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				moved := geom.Translation(geom.Vec3{X: 2, Y: 1.5, Z: -1})
+				wall := geom.Asset{ID: "wall", Vertices: []geom.Vec3{{X: -1, Y: 0, Z: 0}, {X: 1, Y: 0, Z: 0}, {X: 1, Y: 2, Z: 0}, {X: -1, Y: 2, Z: 0}}, Triangles: []geom.Triangle{{Indices: [3]uint32{0, 1, 2}}, {Indices: [3]uint32{0, 2, 3}}}}
+				wider := wall
+				wider.Vertices = []geom.Vec3{{X: -3, Y: 0, Z: 0}, {X: 3, Y: 0, Z: 0}, {X: 3, Y: 2, Z: 0}, {X: -3, Y: 2, Z: 0}}
+				steps := []geom.Changes{
+					{Assets: []geom.Asset{wall}, Instances: []geom.Instance{{ID: "gate", AssetID: "wall", Transform: geom.Translation(geom.Vec3{X: 4, Z: 4})}}},
+					// A gate changing state: the same placement swaps its asset.
+					{Instances: []geom.Instance{{ID: "gate", AssetID: "bridge", Transform: geom.Translation(geom.Vec3{X: 4, Y: -2.5, Z: 4})}}},
+					{Instances: []geom.Instance{{ID: "gate", AssetID: "wall", Transform: geom.Translation(geom.Vec3{X: 4, Z: 4})}, {ID: "bridge", AssetID: "bridge", Transform: moved}}},
+					{Assets: []geom.Asset{wider}},
+					{Volumes: []geom.Volume{{ID: "block", Shape: "box", Exclude: true, Bounds: geom.Bounds{Min: geom.Vec3{X: -6, Y: -.2, Z: -6}, Max: geom.Vec3{X: -4, Y: 2, Z: -4}}}}, RemoveLinks: []string{"stairs"}},
+					{RemoveInstances: []string{"gate"}, RemoveAssets: []string{"wall"}, RemoveVolumes: []string{"paint"}},
+					{Links: []geom.Link{{ID: "ladder", Start: geom.Vec3{X: 5, Y: .1, Z: 5}, End: geom.Vec3{X: 2, Y: 4.6, Z: -1}, Radius: .4, Flags: 1, Bidirectional: true}}, Instances: []geom.Instance{{ID: "ground", AssetID: "ground", Transform: geom.Identity(), Disabled: true}}},
+				}
+				for i, changes := range steps {
+					next, _, err := source.Update(changes)
+					if err != nil {
+						t.Fatalf("step %d: %v", i, err)
+					}
+					// The earlier capture stays usable and unchanged.
+					before := source.SourceFingerprint()
+					got, err := next.BuildTiles(context.Background(), cfg, nil)
+					if err != nil {
+						t.Fatalf("step %d: %v", i, err)
+					}
+					want := separateSourceBuild(t, next.Scene().Source(), cfg, nil)
+					if !bytes.Equal(preparedBytes(t, want), preparedBytes(t, got)) {
+						t.Fatalf("step %d: updated source baked a different bundle", i)
+					}
+					if !reflect.DeepEqual(want.Sources, got.Sources) || source.SourceFingerprint() != before {
+						t.Fatalf("step %d: diagnostics or the earlier capture changed", i)
+					}
+					fresh, err := PrepareSource(next.Scene().Source(), cfg.Settings.Origin, cfg.Strict)
+					if err != nil || fresh.SourceFingerprint() != next.SourceFingerprint() || fresh.ResolvedFingerprint() != next.ResolvedFingerprint() || fresh.TriangleCount() != next.TriangleCount() {
+						t.Fatalf("step %d: updated source differs from a fresh preparation: %v", i, err)
+					}
+					source = next
+				}
+			})
+		}
+	}
+}

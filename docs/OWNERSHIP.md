@@ -14,20 +14,40 @@ Avoidance radius and traversal costs do not change baked clearance.
 immutable handle bound to the exact origin bits and strictness policy. It retains
 canonical assets and placements instead of a triangle copy for every placement.
 One validation/hash pass preserves exact resolved fingerprints and diagnostics.
-The first nonempty build constructs shared local asset indexes and a placement
-index; repeated `BuildTiles` calls expand only selected tile geometry. Concurrent builds can share the handle. Configuration, precision, resource
+The first nonempty build constructs a placement index, and each asset's local
+index is built the first time a tile reaches that asset; repeated `BuildTiles`
+calls expand only selected tile geometry. Concurrent builds can share the handle. Configuration, precision, resource
 limits and output validation still run for each build. Result diagnostics and
 link metadata, including nested profile lists, are independent copies; later
 mutation of either the original scene or returned output cannot change the handle.
 
+`PreparedSource.Update` derives the source after a change without preparing the
+scene again. Successive sources share every unchanged asset with its local
+index and every unchanged placement with its resolved summary (triangle count,
+bounds, digest), so only the changed elements are copied, validated, transformed
+and hashed. Replacing an asset re-resolves the placements that use it. The
+fingerprints are sums of per-element hashes, so they are updated from the
+changed elements too. The result equals preparing the changed scene from
+scratch: same fingerprints, diagnostics, rasterization order and tile bytes.
+
+`bake.PrepareAdoptedSource` prepares the source of an already baked bundle from
+that bundle's resolved fingerprint. It validates assets, references and
+transforms and hashes the assets, but transforms no triangle: a placement is
+resolved only when a change removes or replaces it, or when `TriangleCount`,
+`TriangleAt`, `Objects` or a non-strict build's source diagnostics need the
+whole scene. Until then the placement index uses conservative transformed asset
+bounds, which cannot change a tile because every triangle is still tested
+exactly. The fingerprint is taken on trust; `Verified` resolves everything and
+recomputes it.
+
 `dynamic.World` retains one prepared source for its current desired geometry;
 an in-flight worker can retain an earlier coherent capture until it finishes.
-`Apply` resolves accepted changes once, then publishes the source, metadata and
-revision together. Failure or supersession leaves the prior capture intact.
-This avoids validating and hashing the scene again during `Prepare`, at the
-cost of retaining canonical assets, placements and shared local indexes alongside
-authored source. Include those allocations and active build captures in memory
-measurements. Prepared sources
+`Apply` derives the next source from the changed elements, then publishes the
+source and revision together. Failure or supersession leaves the prior capture
+intact. The retained source is the canonical assets, their local indexes and
+one small record per placement; it is also the authored desired state that
+`Desired` and `Checkpoint` copy. Include those allocations and active build
+captures in memory measurements. Prepared sources
 retain no snapshots, and snapshots retain neither prepared sources nor indexes.
 
 `dynamic.World.Apply` validates and copies desired state. Object revision zero
@@ -37,9 +57,11 @@ selects padded dirty tile columns, including vertical clearance for exclusions.
 Repeated changes coalesce by tile identity. Dirty state is bounded by the fixed
 region's maximum 65,536 columns. The library schedules no goroutines.
 
-Large `Apply` calls belong on a host coordinator/worker: validation currently
-resolves the scene to compute exact changed source bounds. That work occurs
-outside the publication lock, and a concurrent desired edit can return
+`Apply` validates and resolves only the changed elements and takes the changed
+source bounds from their old and new resolved summaries, so its cost follows
+the geometry of the changed objects. A change to a large asset, or the first
+tile build that reaches a large asset and indexes it, still belongs on a host
+coordinator/worker. That work occurs outside the publication lock, and a concurrent desired edit can return
 `ErrSuperseded` for recapture/retry. Coordinate actual geometry activation with
 acceptance/quarantine; do not remove a physical bridge before the host marks its
 navigation unavailable. `World.Pending()` is the constant-time tick readiness

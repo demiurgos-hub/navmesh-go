@@ -2,6 +2,7 @@ package dynamic_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -44,32 +45,63 @@ func TestAdoptPublishesVerifiedBundleAndAcceptsLiveUpdates(t *testing.T) {
 	}
 }
 
-func TestAdoptDefersResolutionUntilRequested(t *testing.T) {
+func TestAdoptedUpdateMatchesFreshBake(t *testing.T) {
+	scene, c := testworld.Scene()
+	w, err := dynamic.Adopt(context.Background(), scene, c, bakedBundle(t, scene, c))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No placement of the adopted source has been resolved; the change resolves
+	// only the one it removes, yet publishes the fingerprints of a full bake.
+	if _, err = w.Apply(dynamic.Changes{RemoveInstances: []string{"bridge-instance"}}); err != nil {
+		t.Fatal(err)
+	}
+	commit(t, w)
+	desired, config, _ := w.Desired()
+	published, err := w.Snapshot().Bundle()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := bakedBundle(t, desired, config)
+	if published.SourceFingerprint != fresh.SourceFingerprint || published.ResolvedFingerprint != fresh.ResolvedFingerprint {
+		t.Fatal("adopted update diverged from a fresh bake of the same source")
+	}
+	if err = w.VerifySource(context.Background()); err != nil || w.Pending() {
+		t.Fatal("verification rejected an exactly updated adopted source", err)
+	}
+}
+
+func TestVerifySourceConfirmsMatchingBundle(t *testing.T) {
 	scene, c := testworld.Scene()
 	bundle := bakedBundle(t, scene, c)
 	w, err := dynamic.Adopt(context.Background(), scene, c, bundle)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = w.ResolveSource(); err != nil {
+	if err = w.VerifySource(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if err = w.ResolveSource(); err != nil {
+	if err = w.VerifySource(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if u := w.Status(); w.Pending() || len(u.Dirty) != 0 || u.State != dynamic.Committed {
 		t.Fatalf("matching resolution dirtied the adopted bundle: %+v", u)
 	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err = w.VerifySource(cancelled); !errors.Is(err, context.Canceled) {
+		t.Fatal("cancelled verification resolved the source", err)
+	}
 }
 
-func TestAdoptedResolutionIsSharedByConcurrentCallers(t *testing.T) {
+func TestVerificationSharesResolutionWithConcurrentUpdates(t *testing.T) {
 	scene, c := testworld.Scene()
 	w, err := dynamic.Adopt(context.Background(), scene, c, bakedBundle(t, scene, c))
 	if err != nil {
 		t.Fatal(err)
 	}
 	errs := make(chan error, 2)
-	go func() { errs <- w.ResolveSource() }()
+	go func() { errs <- w.VerifySource(context.Background()) }()
 	go func() {
 		_, err := w.Apply(dynamic.Changes{RemoveInstances: []string{"bridge-instance"}})
 		errs <- err
@@ -85,7 +117,7 @@ func TestAdoptedResolutionIsSharedByConcurrentCallers(t *testing.T) {
 	}
 }
 
-func TestAdoptRebakesWhenResolvedGeometryDiffers(t *testing.T) {
+func TestVerifySourceRebakesWhenResolvedGeometryDiffers(t *testing.T) {
 	scene, c := testworld.Scene()
 	bundle := bakedBundle(t, scene, c)
 	resolved := bundle.ResolvedFingerprint
@@ -97,7 +129,10 @@ func TestAdoptRebakesWhenResolvedGeometryDiffers(t *testing.T) {
 	if projection(t, w.Snapshot(), 3.1).Code != navmesh.Complete {
 		t.Fatal("adopted bundle was not published before resolution")
 	}
-	if err = w.ResolveSource(); err != nil {
+	if u := w.Status(); w.Pending() || len(u.Dirty) != 0 {
+		t.Fatalf("adoption resolved or dirtied the source unasked: %+v", u)
+	}
+	if err = w.VerifySource(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	keys, _ := bake.TileKeys(c)

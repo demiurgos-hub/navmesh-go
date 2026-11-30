@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- A source change now costs time in proportion to the objects it touches
+  instead of to the scene. `bake.PreparedSource.Update` and
+  `geom.PreparedScene.Update` derive the next source from the previous one,
+  sharing every unchanged asset, its local spatial index and every unchanged
+  placement; `dynamic.World.Apply` uses them and validates, transforms and
+  hashes only the changed elements. Asset indexes are built the first time a
+  tile reaches the asset rather than all at once on the first build of every
+  new source, and their construction selects medians instead of sorting each
+  level. Baked tiles are byte-identical.
+
+- Source and resolved fingerprints are sums modulo 2^256 of one hash per asset,
+  object, volume and link (see `docs/FORMAT.md`), so a change updates them from
+  the changed elements. Their values differ from earlier releases: rebake
+  persisted bundles, and note that `dynamic` checkpoints written earlier fail
+  their source fingerprint check on restore. The sums identify caches and
+  checkpoints; they are not collision resistant against crafted input.
+
+- `dynamic.Adopt` no longer resolves the adopted source at all, and
+  `World.ResolveSource` is removed. The bundle's resolved fingerprint is
+  trusted, and later changes resolve only the placements they touch.
+  `World.VerifySource` is the opt-in check: it resolves every placement and, if
+  the recomputed fingerprint differs from the bundle's, dirties every column so
+  the next `Prepare` rebakes from source. `bake.PrepareAdoptedSource`,
+  `geom.Scene.PrepareAdopted` and `Verified` expose the same steps. A source
+  that is not strict still resolves every placement on its first build, to
+  report all omitted triangles.
+
+- `dynamic.Changes` is now an alias of `geom.Changes`. `dynamic.World.Desired`
+  and checkpoints list source elements in ID order.
+
 - `Surface.PathPossible` reports in constant time, without allocating, whether
   any route can join two surfaces of one snapshot, as A* `IsPathPossible` does.
   Snapshot assembly labels connected regions through every Detour link,
@@ -14,14 +44,10 @@
   and configuration without baking or resolving it. It verifies source and
   settings fingerprints, identity, revision and complete column coverage, then
   accepts the same live `Apply`/`Prepare`/`Commit` updates as `dynamic.New`.
-  Source resolution is deferred to `World.ResolveSource` or the first `Apply`
-  or `Prepare`; a resolved fingerprint that differs from the bundle's dirties
-  every column so the next `Prepare` rebakes from source.
 
-- Resolved fingerprints hash fixed binary triangle records per object instead of
-  canonical JSON, so the values differ from earlier releases. Rebake persisted
-  bundles. `bake.PreparedSource.Objects` exposes each placement's bounds and
-  triangle digest without expanding its triangles.
+- Object digests in resolved fingerprints hash fixed binary triangle records
+  instead of canonical JSON. `bake.PreparedSource.Objects` exposes each
+  placement's bounds and triangle digest without expanding its triangles.
 
 - Contour triangulation checks both endpoint interior cones before clipping an
   ear, preserving obstacle holes at duplicated bridge vertices instead of

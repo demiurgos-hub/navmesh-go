@@ -106,10 +106,12 @@ func TestDefaultClearanceFingerprintAndArtifactBytesRemainCompatible(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The layout is compared under the producer's resolved-fingerprint
-	// definition, which hashed this empty scene's canonical JSON.
+	// The layout is compared under the producer's fingerprint definitions,
+	// which hashed this empty scene's canonical JSON.
 	legacy := sha256.Sum256([]byte(`{"Triangles":null,"Volumes":null,"Links":null}`))
 	result.Bundle.ResolvedFingerprint = fmt.Sprintf("%x", legacy)
+	legacy = sha256.Sum256([]byte(`{"Assets":null,"Instances":null,"Volumes":null,"Links":null}`))
+	result.Bundle.SourceFingerprint = fmt.Sprintf("%x", legacy)
 	encoded, err := artifact.Encode(result.Bundle)
 	if err != nil {
 		t.Fatal(err)

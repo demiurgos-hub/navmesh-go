@@ -1,48 +1,48 @@
 package dynamic
 
 import (
-	"crypto/sha256"
-	"encoding/json"
 	"math"
 
-	"github.com/demiurgos-hub/navmesh-go/bake"
 	"github.com/demiurgos-hub/navmesh-go/geom"
 )
 
-// Metadata belongs to one immutable desired source capture. Geometry signatures
-// use resolved vertex/area/order identity, so revision-only instance updates and
-// unused asset edits retain the same dirty-region behavior as source resolution.
-type sourceMetadata struct {
-	fingerprint         string
-	resolvedFingerprint string
-	objects             map[string]sourceObject
-}
-type sourceObject struct {
-	signature [32]byte
-	bounds    geom.Bounds
-}
-
-func sourceState(scene geom.Scene, resolved *bake.PreparedSource, origin geom.Vec3, region geom.Bounds, agentHeight float64) sourceMetadata {
-	out := sourceMetadata{fingerprint: resolved.SourceFingerprint(), resolvedFingerprint: resolved.ResolvedFingerprint(), objects: make(map[string]sourceObject, len(scene.Instances)+len(scene.Volumes)+len(scene.Links))}
-	for _, object := range resolved.Objects() {
-		out.objects["object:"+object.ID] = sourceObject{object.Signature, sourceWorldBounds(object.Bounds, origin)}
-	}
-	// Resolve has already validated the full scene and its JSON fingerprint;
-	// these small value records cannot introduce a serialization error.
-	for _, volume := range scene.Volumes {
-		data, _ := json.Marshal(volume)
-		bounds := volume.Bounds
-		if volume.Exclude {
-			bounds.Min.Y -= agentHeight
+// changedSourceBounds returns the world-space boxes whose columns one source
+// update invalidates. Objects compare resolved vertex/area/order identity, so
+// revision-only instance updates and unused asset edits dirty nothing; every
+// listed volume or link changed its authored content, revision included.
+func changedSourceBounds(summary geom.UpdateSummary, origin geom.Vec3, region geom.Bounds, agentHeight float64) []geom.Bounds {
+	var boxes []geom.Bounds
+	for _, object := range summary.Objects {
+		if object.Before != nil && object.After != nil && object.Before.Signature == object.After.Signature {
+			continue
 		}
-		out.objects["volume:"+volume.ID] = sourceObject{sha256.Sum256(data), bounds}
+		if object.Before != nil {
+			boxes = append(boxes, sourceWorldBounds(object.Before.Bounds, origin))
+		}
+		if object.After != nil {
+			boxes = append(boxes, sourceWorldBounds(object.After.Bounds, origin))
+		}
 	}
-	for _, link := range scene.Links {
-		data, _ := json.Marshal(link)
-		bounds := sourceLinkBounds(link, region)
-		out.objects["link:"+link.ID] = sourceObject{sha256.Sum256(data), bounds}
+	for _, change := range summary.Volumes {
+		for _, volume := range []*geom.Volume{change.Before, change.After} {
+			if volume == nil {
+				continue
+			}
+			bounds := volume.Bounds
+			if volume.Exclude {
+				bounds.Min.Y -= agentHeight
+			}
+			boxes = append(boxes, bounds)
+		}
 	}
-	return out
+	for _, change := range summary.Links {
+		for _, link := range []*geom.Link{change.Before, change.After} {
+			if link != nil {
+				boxes = append(boxes, sourceLinkBounds(*link, region))
+			}
+		}
+	}
+	return boxes
 }
 
 func sourceLinkBounds(link geom.Link, region geom.Bounds) geom.Bounds {
@@ -76,23 +76,4 @@ func sourceWorldBounds(b geom.Bounds, origin geom.Vec3) geom.Bounds {
 	b.Min = geom.Vec3{X: math.Nextafter(b.Min.X+origin.X, math.Inf(-1)), Y: math.Nextafter(b.Min.Y+origin.Y, math.Inf(-1)), Z: math.Nextafter(b.Min.Z+origin.Z, math.Inf(-1))}
 	b.Max = geom.Vec3{X: math.Nextafter(b.Max.X+origin.X, math.Inf(1)), Y: math.Nextafter(b.Max.Y+origin.Y, math.Inf(1)), Z: math.Nextafter(b.Max.Z+origin.Z, math.Inf(1))}
 	return b
-}
-
-func changedSourceBounds(old, next sourceMetadata) []geom.Bounds {
-	var boxes []geom.Bounds
-	for id, before := range old.objects {
-		after, exists := next.objects[id]
-		if !exists || before.signature != after.signature {
-			boxes = append(boxes, before.bounds)
-			if exists {
-				boxes = append(boxes, after.bounds)
-			}
-		}
-	}
-	for id, after := range next.objects {
-		if _, exists := old.objects[id]; !exists {
-			boxes = append(boxes, after.bounds)
-		}
-	}
-	return boxes
 }

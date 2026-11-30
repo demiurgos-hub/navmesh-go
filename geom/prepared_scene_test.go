@@ -94,11 +94,18 @@ func TestPreparedSceneStoresCanonicalGeometryOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(prepared.assets) != 1 || len(prepared.assets[0].Triangles) != 5 || len(prepared.metadata.Triangles) != 0 {
+	if len(prepared.assets) != 1 || len(prepared.assets[0].Triangles) != 5 || len(prepared.Metadata().Triangles) != 0 {
 		t.Fatal("preparation expanded shared geometry")
 	}
-	index := prepared.NewIndex()
-	if len(index.assets) != 1 || len(index.assets[0].bounds) != 5 {
+	for _, instance := range prepared.instances {
+		if instance.asset != prepared.assets[0] {
+			t.Fatal("placements do not share their asset")
+		}
+	}
+	if err := prepared.Index().Visit(Bounds{Min: Vec3{-100, -100, -100}, Max: Vec3{100, 100, 100}}, func(ResolvedTriangle) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(prepared.assets[0].search().bounds) != 5 || len(prepared.Index().placementIDs) != len(prepared.Objects()) {
 		t.Fatal("index expanded shared geometry")
 	}
 	before, _ := prepared.TriangleAt(0)

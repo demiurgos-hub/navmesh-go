@@ -48,23 +48,18 @@ type Update struct {
 // are rejected; removing an object never removes its shared asset or terrain.
 // Revision zero requests automatic increment; explicit revisions must advance
 // when behavior changes. Repeating an unchanged object is idempotent.
-type Changes struct {
-	Assets                                                    []geom.Asset
-	Instances                                                 []geom.Instance
-	Volumes                                                   []geom.Volume
-	Links                                                     []geom.Link
-	RemoveAssets, RemoveInstances, RemoveVolumes, RemoveLinks []string
-}
+type Changes = geom.Changes
 
 // World is a concurrency-safe desired-state registry and snapshot publisher.
 // Call Prepare on a host-owned background worker, Commit on its publication
 // thread, and Acquire for concurrent readers. No background work is implicit.
-// Desired geometry retains its resolved triangles and lazy spatial index to
-// avoid repeating resolution on every preparation. This increases retained
-// source memory; runtime snapshots and leases do not retain that source cache.
+// Desired geometry retains its canonical assets, their lazily built spatial
+// indexes and each placement's resolved summary, and shares all of them between
+// successive desired states, so Apply and Prepare cost time in proportion to a
+// change. This increases retained source memory; runtime snapshots and leases
+// do not retain that source cache.
 type World struct {
 	mu          sync.Mutex
-	scene       geom.Scene
 	config      bake.Config
 	revision    uint64
 	current     *navmesh.Snapshot
@@ -78,37 +73,24 @@ type World struct {
 	unavailable map[artifact.TileKey]bool
 	safety      atomic.Pointer[Safety]
 	safetyToken uint64
-	source      sourceMetadata
-	geometry    *bake.PreparedSource
-	// deferred holds an adopted scene whose geometry is not yet resolved.
-	// Until ResolveSource installs it, source carries only the fingerprints.
-	deferred *deferredSource
-}
-
-// deferredSource resolves an adopted scene once, outside the publication lock.
-type deferredSource struct {
-	once     sync.Once
-	scene    geom.Scene
-	config   bake.Config
-	expected string
+	// geometry is the immutable desired source; Apply replaces it whole.
 	geometry *bake.PreparedSource
-	source   sourceMetadata
-	err      error
 }
 
-func (d *deferredSource) resolve() {
-	d.once.Do(func() {
-		d.geometry, d.err = bake.PrepareSource(d.scene, d.config.Settings.Origin, d.config.Strict)
-		if d.err == nil {
-			d.source = sourceState(d.scene, d.geometry, d.config.Settings.Origin, d.config.Settings.Bounds, d.config.Profile.Height)
-		}
-	})
+// ownedScene copies the containers whose elements receive revisions; the
+// prepared source then copies every retained array.
+func ownedScene(scene geom.Scene) (geom.Scene, error) {
+	scene.Instances = append([]geom.Instance(nil), scene.Instances...)
+	scene.Volumes = append([]geom.Volume(nil), scene.Volumes...)
+	scene.Links = append([]geom.Link(nil), scene.Links...)
+	changes := Changes{Instances: scene.Instances, Volumes: scene.Volumes, Links: scene.Links}
+	return scene, normalizeRevisions(nil, &changes)
 }
 
 // New bakes and validates initial source geometry synchronously.
 func New(ctx context.Context, scene geom.Scene, config bake.Config) (*World, error) {
-	scene = scene.Clone()
-	if err := normalizeRevisions(geom.Scene{}, &scene); err != nil {
+	scene, err := ownedScene(scene)
+	if err != nil {
 		return nil, err
 	}
 	if ctx == nil {
@@ -132,21 +114,19 @@ func New(ctx context.Context, scene geom.Scene, config bake.Config) (*World, err
 	if err != nil {
 		return nil, err
 	}
-	source := sourceState(scene, geometry, config.Settings.Origin, config.Settings.Bounds, config.Profile.Height)
-	return &World{scene: scene, source: source, geometry: geometry, config: config, revision: snapshot.Revision(), current: snapshot, dirty: map[artifact.TileKey]bool{}, state: Committed, leases: map[*navmesh.Snapshot]int{}, unavailable: map[artifact.TileKey]bool{}}, nil
+	return &World{geometry: geometry, config: config, revision: snapshot.Revision(), current: snapshot, dirty: map[artifact.TileKey]bool{}, state: Committed, leases: map[*navmesh.Snapshot]int{}, unavailable: map[artifact.TileKey]bool{}}, nil
 }
 
 // Adopt publishes a previously baked bundle for source geometry without baking
 // or resolving it. Source and settings fingerprints, world identity, revision,
 // profile and settings must match, and the bundle must cover every configured
-// column once. Resolution can differ across module revisions, Go toolchains
-// and architectures, so key persisted bundles by all three. Geometry is
-// resolved by ResolveSource or the first Apply or Prepare; if its resolved
-// fingerprint differs from the bundle's, every column becomes dirty and the
-// next Prepare rebakes the region from source.
+// column once. The bundle's resolved fingerprint is trusted: resolution can
+// differ across module revisions, Go toolchains and architectures, so key
+// persisted bundles by all three, or call VerifySource. Later changes resolve
+// only the placements they touch.
 func Adopt(ctx context.Context, scene geom.Scene, config bake.Config, bundle artifact.Bundle) (*World, error) {
-	scene = scene.Clone()
-	if err := normalizeRevisions(geom.Scene{}, &scene); err != nil {
+	scene, err := ownedScene(scene)
+	if err != nil {
 		return nil, err
 	}
 	if ctx == nil {
@@ -158,7 +138,7 @@ func Adopt(ctx context.Context, scene geom.Scene, config bake.Config, bundle art
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	fingerprint, err := scene.Fingerprint()
+	geometry, err := bake.PrepareAdoptedSource(scene, config.Settings.Origin, config.Strict, bundle.ResolvedFingerprint)
 	if err != nil {
 		return nil, err
 	}
@@ -166,7 +146,7 @@ func Adopt(ctx context.Context, scene geom.Scene, config bake.Config, bundle art
 	if err != nil {
 		return nil, err
 	}
-	if bundle.SourceFingerprint != fingerprint || bundle.SettingsFingerprint != settings {
+	if bundle.SourceFingerprint != geometry.SourceFingerprint() || bundle.SettingsFingerprint != settings {
 		return nil, errors.New("dynamic: adopted bundle was baked from different source geometry or settings")
 	}
 	if bundle.WorldID != config.WorldID || bundle.Revision != config.Revision || bundle.Profile != config.Profile || bundle.Settings != config.Settings {
@@ -193,48 +173,46 @@ func Adopt(ctx context.Context, scene geom.Scene, config bake.Config, bundle art
 	if err != nil {
 		return nil, err
 	}
-	source := sourceMetadata{fingerprint: fingerprint, resolvedFingerprint: bundle.ResolvedFingerprint}
-	deferred := &deferredSource{scene: scene, config: config, expected: bundle.ResolvedFingerprint}
-	return &World{scene: scene, source: source, deferred: deferred, config: config, revision: snapshot.Revision(), current: snapshot, dirty: map[artifact.TileKey]bool{}, state: Committed, leases: map[*navmesh.Snapshot]int{}, unavailable: map[artifact.TileKey]bool{}}, nil
+	return &World{geometry: geometry, config: config, revision: snapshot.Revision(), current: snapshot, dirty: map[artifact.TileKey]bool{}, state: Committed, leases: map[*navmesh.Snapshot]int{}, unavailable: map[artifact.TileKey]bool{}}, nil
 }
 
-// ResolveSource resolves geometry that Adopt deferred; it is a no-op otherwise.
-// Apply and Prepare call it, so a host only calls it on its own background
-// worker to keep that synchronous cost off the first live update.
-func (w *World) ResolveSource() error {
-	w.mu.Lock()
-	d := w.deferred
-	w.mu.Unlock()
-	if d == nil {
-		return nil
+// VerifySource resolves every placement of the desired source and recomputes
+// its resolved fingerprint, which Adopt took from the bundle on trust. If they
+// differ, the published tiles were baked from other geometry: every column
+// becomes dirty and the next Prepare rebakes the region from source. It
+// resolves the whole scene, so run it on a background worker; a concurrent
+// desired-state edit returns ErrSuperseded.
+func (w *World) VerifySource(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("dynamic: nil context")
 	}
-	d.resolve()
-	if d.err != nil {
-		return d.err
+	w.mu.Lock()
+	geometry := w.geometry
+	w.mu.Unlock()
+	verified, err := geometry.Verified(ctx)
+	if err != nil || verified == geometry {
+		return err
+	}
+	keys, err := bake.TileKeys(w.config)
+	if err != nil {
+		return err
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.deferred != d {
-		return nil
+	if w.geometry != geometry {
+		return ErrSuperseded
 	}
-	if d.source.resolvedFingerprint != d.expected {
-		keys, err := bake.TileKeys(w.config)
-		if err != nil {
-			return err
-		}
-		if w.revision == ^uint64(0) {
-			return errors.New("dynamic: revision exhausted")
-		}
-		for _, key := range keys {
-			w.dirty[key] = true
-		}
-		w.revision++
-		w.prepared = nil
-		w.invalidateSafetyLocked()
-		w.state = Pending
+	if w.revision == ^uint64(0) {
+		return errors.New("dynamic: revision exhausted")
 	}
-	w.deferred = nil
-	w.source, w.geometry = d.source, d.geometry
+	for _, key := range keys {
+		w.dirty[key] = true
+	}
+	w.geometry = verified
+	w.revision++
+	w.prepared = nil
+	w.invalidateSafetyLocked()
+	w.state = Pending
 	return nil
 }
 
@@ -264,52 +242,35 @@ func (w *World) Desired() (geom.Scene, bake.Config, uint64) {
 	w.mu.Lock()
 	c := w.config
 	c.Revision = w.revision
-	scene, revision := w.scene, w.revision
+	geometry, revision := w.geometry, w.revision
 	w.mu.Unlock()
-	return scene.Clone(), c, revision
+	return geometry.Scene().Source().Clone(), c, revision
 }
 
-// Apply validates a complete desired-state mutation before accepting it.
-// Failed builds retain these sources and dirty columns for an explicit retry.
-// Validation may inspect the full source scene; run large changes off the tick.
-// It never holds the publication lock during geometry resolution. Concurrent
-// desired-state edits may return ErrSuperseded and should be recaptured/retried.
+// Apply validates a desired-state mutation before accepting it. Failed builds
+// retain these sources and dirty columns for an explicit retry. Only the
+// changed elements are validated and resolved, against the retained source:
+// the cost follows the geometry of the changed objects, so run changes to large
+// assets off the tick. It never holds the publication lock during geometry
+// resolution. Concurrent desired-state edits may return ErrSuperseded and
+// should be recaptured/retried.
 func (w *World) Apply(ch Changes) (Update, error) {
-	if err := w.ResolveSource(); err != nil {
-		return Update{}, err
-	}
 	w.mu.Lock()
-	previous, config, revision, priorSource := w.scene, w.config, w.revision, w.source
+	previous, config, revision := w.geometry, w.config, w.revision
 	w.mu.Unlock()
-	// Every retained source is private and immutable. Copy incoming arrays;
-	// merge creates new containers while unchanged geometry remains read-only.
-	owned := (geom.Scene{Assets: ch.Assets, Instances: ch.Instances, Volumes: ch.Volumes, Links: ch.Links}).Clone()
-	next := previous
-	var err error
-	next.Assets, err = merge(next.Assets, owned.Assets, ch.RemoveAssets, func(v geom.Asset) string { return v.ID })
+	// Revisions are assigned on private copies of the incoming elements; the
+	// prepared source then copies every array it retains.
+	ch.Instances = append([]geom.Instance(nil), ch.Instances...)
+	ch.Volumes = append([]geom.Volume(nil), ch.Volumes...)
+	ch.Links = append([]geom.Link(nil), ch.Links...)
+	if err := normalizeRevisions(previous.Scene(), &ch); err != nil {
+		return Update{}, err
+	}
+	geometry, summary, err := previous.Update(ch)
 	if err != nil {
 		return Update{}, err
 	}
-	next.Instances, err = merge(next.Instances, owned.Instances, ch.RemoveInstances, func(v geom.Instance) string { return v.ID })
-	if err != nil {
-		return Update{}, err
-	}
-	next.Volumes, err = merge(next.Volumes, owned.Volumes, ch.RemoveVolumes, func(v geom.Volume) string { return v.ID })
-	if err != nil {
-		return Update{}, err
-	}
-	next.Links, err = merge(next.Links, owned.Links, ch.RemoveLinks, func(v geom.Link) string { return v.ID })
-	if err != nil {
-		return Update{}, err
-	}
-	if err = normalizeRevisions(previous, &next); err != nil {
-		return Update{}, err
-	}
-	geometry, err := bake.PrepareSource(next, config.Settings.Origin, config.Strict)
-	if err != nil {
-		return Update{}, err
-	}
-	if priorSource.fingerprint == geometry.SourceFingerprint() {
+	if previous.SourceFingerprint() == geometry.SourceFingerprint() {
 		w.mu.Lock()
 		if w.revision != revision {
 			w.mu.Unlock()
@@ -323,18 +284,20 @@ func (w *World) Apply(ch Changes) (Update, error) {
 	if revision == ^uint64(0) {
 		return Update{}, errors.New("dynamic: revision exhausted")
 	}
-	nextSource := sourceState(next, geometry, config.Settings.Origin, config.Settings.Bounds, config.Profile.Height)
-	boxes := changedSourceBounds(priorSource, nextSource)
-	keys, err := bake.TileKeys(config)
-	if err != nil {
-		return Update{}, err
-	}
+	boxes := changedSourceBounds(summary, config.Settings.Origin, config.Settings.Bounds, config.Profile.Height)
 	dirty := make([]artifact.TileKey, 0)
-	for _, key := range keys {
-		for _, box := range boxes {
-			if bake.TileBounds(config, key).Intersects(box) {
-				dirty = append(dirty, key)
-				break
+	if len(boxes) > 0 {
+		keys, err := bake.TileKeys(config)
+		if err != nil {
+			return Update{}, err
+		}
+		for _, key := range keys {
+			tile := bake.TileBounds(config, key)
+			for _, box := range boxes {
+				if tile.Intersects(box) {
+					dirty = append(dirty, key)
+					break
+				}
 			}
 		}
 	}
@@ -346,8 +309,6 @@ func (w *World) Apply(ch Changes) (Update, error) {
 	for _, key := range dirty {
 		w.dirty[key] = true
 	}
-	w.scene = next
-	w.source = nextSource
 	w.geometry = geometry
 	w.revision++
 	w.invalidateSafetyLocked()
@@ -360,41 +321,6 @@ func (w *World) Apply(ch Changes) (Update, error) {
 	w.mu.Unlock()
 	sortKeys(u.Dirty)
 	return u, nil
-}
-func merge[T any](old, upserts []T, removes []string, id func(T) string) ([]T, error) {
-	m := map[string]T{}
-	for _, v := range old {
-		m[id(v)] = v
-	}
-	seen := map[string]bool{}
-	for _, key := range removes {
-		if key == "" || seen[key] {
-			return nil, errors.New("dynamic: duplicate/empty removal")
-		}
-		seen[key] = true
-		if _, ok := m[key]; !ok {
-			return nil, fmt.Errorf("dynamic: missing removal %q", key)
-		}
-		delete(m, key)
-	}
-	for _, v := range upserts {
-		key := id(v)
-		if key == "" || seen[key] {
-			return nil, errors.New("dynamic: duplicate/conflicting change")
-		}
-		seen[key] = true
-		m[key] = v
-	}
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([]T, 0, len(keys))
-	for _, k := range keys {
-		out = append(out, m[k])
-	}
-	return out, nil
 }
 func sortedKeys(m map[artifact.TileKey]bool) []artifact.TileKey {
 	out := keySlice(m)
@@ -441,9 +367,6 @@ func (c *Candidate) Revision() uint64 {
 // It does not publish. At most three managed generations including staging are
 // permitted; old leased snapshots are never modified or freed by publication.
 func (w *World) Prepare(ctx context.Context) (*Candidate, error) {
-	if err := w.ResolveSource(); err != nil {
-		return nil, err
-	}
 	w.mu.Lock()
 	if w.building || w.prepared != nil {
 		w.mu.Unlock()
@@ -459,8 +382,8 @@ func (w *World) Prepare(ctx context.Context) (*Candidate, error) {
 		w.mu.Unlock()
 		return nil, ErrBusy
 	}
-	// Source captures are immutable: Apply replaces complete owned scenes.
-	scene, cfg, revision, base, source, geometry := w.scene, w.config, w.revision, w.current, w.source, w.geometry
+	// Source captures are immutable: Apply replaces the whole prepared source.
+	cfg, revision, base, geometry := w.config, w.revision, w.current, w.geometry
 	keys := keySlice(w.dirty)
 	unavailable := keySlice(w.unavailable)
 	cfg.Revision = revision
@@ -500,8 +423,8 @@ func (w *World) Prepare(ctx context.Context) (*Candidate, error) {
 			return fail(err)
 		}
 		b = artifact.Bundle{WorldID: cfg.WorldID, Profile: cfg.Profile, Settings: cfg.Settings,
-			SourceFingerprint: source.fingerprint, ResolvedFingerprint: source.resolvedFingerprint,
-			SettingsFingerprint: fingerprint, Links: scene.Links}
+			SourceFingerprint: geometry.SourceFingerprint(), ResolvedFingerprint: geometry.ResolvedFingerprint(),
+			SettingsFingerprint: fingerprint, Links: geometry.Links()}
 	}
 	b.Revision = revision
 	snapshot, err := base.RebuildColumns(b, keys, unavailable)

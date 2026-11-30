@@ -44,16 +44,15 @@ func (w *World) Checkpoint(id string) ([]byte, error) {
 		return nil, err
 	}
 	w.mu.Lock()
-	p := checkpoint{Version: 1, CheckpointID: id, Revision: w.revision, Scene: w.scene, Config: w.config, Unloaded: keySlice(w.unavailable)}
+	p := checkpoint{Version: 1, CheckpointID: id, Revision: w.revision, Config: w.config, Unloaded: keySlice(w.unavailable)}
+	geometry := w.geometry
 	w.mu.Unlock()
 	sortKeys(p.Unloaded)
-	p.Scene = p.Scene.Clone()
+	// Encoding only reads the shared immutable source arrays.
+	p.Scene = geometry.Scene().Source()
 	p.Config.Revision = p.Revision
 	var err error
-	p.SourceFingerprint, err = p.Scene.Fingerprint()
-	if err != nil {
-		return nil, err
-	}
+	p.SourceFingerprint = geometry.SourceFingerprint()
 	p.SettingsFingerprint, err = p.Config.Fingerprint()
 	if err != nil {
 		return nil, err

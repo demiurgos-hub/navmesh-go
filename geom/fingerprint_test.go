@@ -6,31 +6,117 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math"
+	"math/big"
 	"reflect"
-	"sort"
 	"testing"
 )
 
-func TestFingerprintPreservesCanonicalMarshalBytes(t *testing.T) {
-	s := Scene{Assets: []Asset{{ID: "z", Vertices: []Vec3{}, Triangles: []Triangle{}}, {ID: "a", Vertices: []Vec3{{X: -0.0, Y: 2, Z: 3}}}}, Volumes: []Volume{{ID: "volume", Points: []Vec3{}}}, Links: []Link{{ID: "link<>&\n", Profiles: []string{"z", "a"}, Action: "\u2028\n"}}}
+// referenceSum restates the documented fingerprint: the sum modulo 2^256 of
+// the SHA-256 of the tag and of every record, as 64 hex digits.
+func referenceSum(tag string, records [][]byte) string {
+	sum := new(big.Int).SetBytes(reverse(sha256.Sum256([]byte(tag))))
+	for _, record := range records {
+		sum.Add(sum, new(big.Int).SetBytes(reverse(sha256.Sum256(record))))
+	}
+	sum.Mod(sum, new(big.Int).Lsh(big.NewInt(1), 256))
+	return hex.EncodeToString(sum.FillBytes(make([]byte, 32)))
+}
+
+// reverse reads a digest as a little-endian number.
+func reverse(digest [32]byte) []byte {
+	out := make([]byte, 32)
+	for i, b := range digest {
+		out[31-i] = b
+	}
+	return out
+}
+
+func lengthPrefixed(record []byte, value string) []byte {
+	record = binary.LittleEndian.AppendUint64(record, uint64(len(value)))
+	return append(record, value...)
+}
+
+func TestFingerprintMatchesDocumentedRecords(t *testing.T) {
+	transform := Translation(Vec3{X: 3, Y: math.Copysign(0, -1)})
+	s := Scene{
+		Assets:    []Asset{{ID: "z", Vertices: []Vec3{}, Triangles: []Triangle{}}, {ID: "a", Vertices: []Vec3{{X: math.Copysign(0, -1), Y: 2, Z: 3}, {X: 1}, {Z: 1}}, Triangles: []Triangle{{Indices: [3]uint32{0, 1, 2}, Area: 7}}}},
+		Instances: []Instance{{ID: "placed", AssetID: "a", Revision: 4, Transform: transform, Disabled: true}},
+		Volumes:   []Volume{{ID: "volume", Points: []Vec3{}}},
+		Links:     []Link{{ID: "link<>&\n", Profiles: []string{"z", "a"}, Action: " \n"}},
+	}
 	before := s.Clone()
-	canonical := s.Clone()
-	sort.Slice(canonical.Assets, func(i, j int) bool { return canonical.Assets[i].ID < canonical.Assets[j].ID })
-	sort.Strings(canonical.Links[0].Profiles)
-	data, err := json.Marshal(canonical)
+	var records [][]byte
+	for _, a := range s.Assets {
+		geometry := binary.LittleEndian.AppendUint64(nil, uint64(len(a.Vertices)))
+		for _, v := range a.Vertices {
+			for _, c := range []float64{v.X, v.Y, v.Z} {
+				geometry = binary.LittleEndian.AppendUint64(geometry, math.Float64bits(c))
+			}
+		}
+		geometry = binary.LittleEndian.AppendUint64(geometry, uint64(len(a.Triangles)))
+		for _, tr := range a.Triangles {
+			for _, index := range tr.Indices {
+				geometry = binary.LittleEndian.AppendUint32(geometry, index)
+			}
+			geometry = append(geometry, tr.Area)
+		}
+		digest := sha256.Sum256(geometry)
+		records = append(records, append(lengthPrefixed([]byte{1}, a.ID), digest[:]...))
+	}
+	for _, o := range s.Instances {
+		record := lengthPrefixed(lengthPrefixed([]byte{2}, o.ID), o.AssetID)
+		record = binary.LittleEndian.AppendUint64(record, o.Revision)
+		for _, v := range o.Transform {
+			record = binary.LittleEndian.AppendUint64(record, math.Float64bits(v))
+		}
+		records = append(records, append(record, 1))
+	}
+	volume := s.Volumes[0]
+	volume.Points = nil
+	data, err := json.Marshal(volume)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := sha256.Sum256(data)
+	records = append(records, append([]byte{3}, data...))
+	link := s.Links[0]
+	link.Profiles = []string{"a", "z"}
+	if data, err = json.Marshal(link); err != nil {
+		t.Fatal(err)
+	}
+	records = append(records, append([]byte{4}, data...))
 	got, err := s.Fingerprint()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != hex.EncodeToString(want[:]) {
+	if got != referenceSum("navmesh-go source fingerprint v2\x00", records) {
 		t.Fatal("persisted fingerprint representation changed")
 	}
 	if !reflect.DeepEqual(before, s.Clone()) {
 		t.Fatal("fingerprinting reordered caller slices")
+	}
+	reordered := s.Clone()
+	reordered.Assets[0], reordered.Assets[1] = reordered.Assets[1], reordered.Assets[0]
+	reordered.Volumes[0].Points = nil
+	if again, _ := reordered.Fingerprint(); again != got {
+		t.Fatal("fingerprint depends on list order or on empty against absent arrays")
+	}
+	for name, change := range map[string]func(*Scene){
+		"vertex":         func(s *Scene) { s.Assets[1].Vertices[0].X = 0 },
+		"triangle area":  func(s *Scene) { s.Assets[1].Triangles[0].Area = 8 },
+		"triangle order": func(s *Scene) { s.Assets[1].Triangles[0].Indices = [3]uint32{1, 0, 2} },
+		"asset ID":       func(s *Scene) { s.Assets[0].ID = "y" },
+		"revision":       func(s *Scene) { s.Instances[0].Revision++ },
+		"transform":      func(s *Scene) { s.Instances[0].Transform[7] = 0 },
+		"enabled":        func(s *Scene) { s.Instances[0].Disabled = false },
+		"volume":         func(s *Scene) { s.Volumes[0].Area = 2 },
+		"link":           func(s *Scene) { s.Links[0].Flags = 2 },
+		"removal":        func(s *Scene) { s.Links = nil },
+	} {
+		changed := s.Clone()
+		change(&changed)
+		if other, _ := changed.Fingerprint(); other == got {
+			t.Fatalf("fingerprint ignores a changed %s", name)
+		}
 	}
 }
 
@@ -54,14 +140,13 @@ func TestResolveDoesNotBorrowMutableSourceArrays(t *testing.T) {
 	}
 }
 
-func TestEmptyResolvedFingerprintPreservesNullArrays(t *testing.T) {
+func TestEmptyResolvedFingerprintIsItsTag(t *testing.T) {
 	for _, s := range []Scene{{}, {Assets: []Asset{{ID: "point", Vertices: []Vec3{{}}, Triangles: []Triangle{{}}}}, Instances: []Instance{{ID: "point", AssetID: "point", Transform: Identity()}}}} {
 		r, err := s.Resolve(Vec3{}, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := sha256.Sum256([]byte("navmesh-go resolved fingerprint v2\x00\x00" + `{"Volumes":null,"Links":null}`))
-		if r.ResolvedFingerprint != hex.EncodeToString(want[:]) || r.Triangles != nil {
+		if r.ResolvedFingerprint != referenceSum("navmesh-go resolved fingerprint v3\x00", nil) || r.Triangles != nil {
 			t.Fatal("empty or degenerate geometry changed canonical representation")
 		}
 	}
@@ -70,7 +155,7 @@ func TestEmptyResolvedFingerprintPreservesNullArrays(t *testing.T) {
 // referenceResolvedFingerprint restates the documented resolved representation.
 func referenceResolvedFingerprint(t *testing.T, r Resolved) string {
 	t.Helper()
-	top := []byte("navmesh-go resolved fingerprint v2\x00")
+	var records [][]byte
 	for start := 0; start < len(r.Triangles); {
 		end := start
 		object := sha256.New()
@@ -86,23 +171,26 @@ func referenceResolvedFingerprint(t *testing.T, r Resolved) string {
 			binary.LittleEndian.PutUint64(record[73:], uint64(tr.SourceTriangle))
 			object.Write(record[:])
 		}
-		id := r.Triangles[start].ObjectID
-		top = append(top, 1)
-		top = binary.LittleEndian.AppendUint64(top, uint64(len(id)))
-		top = append(top, id...)
-		top = binary.LittleEndian.AppendUint64(top, uint64(end-start))
-		top = object.Sum(top)
+		record := lengthPrefixed([]byte{1}, r.Triangles[start].ObjectID)
+		record = binary.LittleEndian.AppendUint64(record, uint64(end-start))
+		records = append(records, object.Sum(record))
 		start = end
 	}
-	annotations, err := json.Marshal(struct {
-		Volumes []Volume
-		Links   []Link
-	}{r.Volumes, r.Links})
-	if err != nil {
-		t.Fatal(err)
+	for _, volume := range r.Volumes {
+		data, err := json.Marshal(volume)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, append([]byte{2}, data...))
 	}
-	sum := sha256.Sum256(append(append(top, 0), annotations...))
-	return hex.EncodeToString(sum[:])
+	for _, link := range r.Links {
+		data, err := json.Marshal(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, append([]byte{3}, data...))
+	}
+	return referenceSum("navmesh-go resolved fingerprint v3\x00", records)
 }
 
 func TestResolvedFingerprintSeparatesObjectsAndTriangleIdentity(t *testing.T) {

@@ -31,7 +31,7 @@ still validated before construction.
 ## Bundle fields, in wire order
 
 1. World ID, source fingerprint, resolved-input fingerprint, settings fingerprint:
-   four strings. Fingerprints are lowercase 64-character SHA-256 hex values.
+   four strings. Fingerprints are 64 lowercase hex digits.
 2. Desired/committed revision: uint64.
 3. Profile: ID string; radius, height, maximum slope in degrees, maximum climb:
    four float64 values.
@@ -57,12 +57,30 @@ zero radius/climb remain allowed. No epsilon snaps values across boundaries.
 The policy affects clearance counts and matching padding/validation only,
 never source coordinates, transforms, bounds or terrain samples.
 
-Source fingerprints hash canonical source assets, transforms, objects, volumes,
-and links. Resolved fingerprints hash transformed triangles, areas, volumes,
-and links in region coordinates: a per-object SHA-256 over fixed little-endian
-triangle records (nine binary64 vertex coordinates, area byte, uint64 source
-triangle index), then each object's ID, triangle count and digest in resolution
-order, then canonical JSON volumes and links. Settings fingerprints include the
+Source and resolved fingerprints are sums: the sum modulo 2^256 of the SHA-256
+of a format tag and of one record per element, each digest read as a
+little-endian number, printed as a 256-bit big-endian value. Element IDs are
+unique, so a sum identifies the same content as a hash over the sorted
+elements, and a change updates it by subtracting and adding only the records it
+touches. A sum is not collision resistant against deliberately crafted
+elements. Integers and floats in records are little-endian; strings are a
+uint64 length followed by their bytes.
+
+Source fingerprints (tag `navmesh-go source fingerprint v2\0`) have one record
+per asset (`0x01`, ID, asset digest), instance (`0x02`, ID, asset ID, uint64
+revision, sixteen binary64 transform values, disabled byte), volume (`0x03`,
+canonical JSON) and link (`0x04`, canonical JSON with sorted profiles). An
+asset digest is SHA-256 over the uint64 vertex count, three binary64
+coordinates per vertex, the uint64 triangle count, then three uint32 indices
+and the area byte per triangle.
+
+Resolved fingerprints (tag `navmesh-go resolved fingerprint v3\0`) describe
+transformed triangles, areas, volumes and links in region coordinates. They
+have one record per object with valid triangles (`0x01`, ID, uint64 triangle
+count, object digest), per enabled volume (`0x02`, canonical JSON) and per
+enabled link (`0x03`, canonical JSON). An object digest is SHA-256 over fixed
+triangle records: nine binary64 vertex coordinates, area byte, uint64 source
+triangle index. Settings fingerprints are a plain SHA-256 and include the
 profile, grid, area-to-flag mapping and strict-input setting, excluding resource
 budgets and transaction revision. They are provenance/cache keys, not evidence
 that two arbitrary independently supplied tile payloads were baked correctly.

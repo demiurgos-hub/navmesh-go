@@ -83,7 +83,10 @@ unknown fields and writes a completed bundle through a temporary file.
    The opaque handle retains canonical assets and placements, with one lazy
    local index per shared asset. Only geometry selected for a tile is expanded;
    fingerprints and rasterization order match the fully resolved source. Each
-   build still validates its configuration and owns its outputs.
+   build still validates its configuration and owns its outputs. Its `Update`
+   method derives the source after a change: unchanged assets, their indexes
+   and unchanged placements are shared, so only the changed elements are
+   validated, transformed and hashed.
 3. Persist with `artifact.Encode`; load with bounded `artifact.Decode` and
    `navmesh.NewSnapshot`. Artifacts store explicit construction data,
    fingerprints, settings and tile identities, not native pointer layouts.
@@ -98,9 +101,12 @@ unknown fields and writes a completed bundle through a temporary file.
    `Surface.PathPossible` answers "can any route join these?" in constant time
    from connected regions labelled at assembly, before paying for a search.
 5. For world changes, use `dynamic.World.Apply`, call `Prepare` on a host-owned
-   worker, then `Commit` on the publication thread. Preparation rebuilds dirty
-   columns and assembles an independent snapshot. Readers never observe tile
-   mutation. Superseded candidates cannot commit. Retain managed snapshots with
+   worker, then `Commit` on the publication thread. `Apply` costs time in
+   proportion to the changed objects, not to the scene. Preparation rebuilds
+   dirty columns and assembles an independent snapshot. Readers never observe
+   tile mutation. `dynamic.Adopt` starts a world from a persisted bundle without
+   baking or resolving its source; `World.VerifySource` optionally checks that
+   bundle against freshly resolved geometry. Superseded candidates cannot commit. Retain managed snapshots with
    `Acquire`/`Release`; old handles remain tied to their originating snapshot.
    `World.Safety()` provides a coherent cached quarantine capture. Check support,
    corridor and full movement segments before using old geometry. Select

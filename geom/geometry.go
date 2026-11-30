@@ -191,37 +191,9 @@ func (s Scene) Clone() Scene {
 	return out
 }
 
-// Fingerprint returns a canonical SHA-256 of source content, independent of
-// object/asset list order. Triangle order remains significant.
-func (s Scene) Fingerprint() (string, error) {
-	// Sorting owns only the containers; the immutable geometry arrays are read.
-	s.Assets = append([]Asset(nil), s.Assets...)
-	s.Instances = append([]Instance(nil), s.Instances...)
-	s.Volumes = append([]Volume(nil), s.Volumes...)
-	s.Links = append([]Link(nil), s.Links...)
-	for i := range s.Assets {
-		if len(s.Assets[i].Vertices) == 0 {
-			s.Assets[i].Vertices = nil
-		}
-		if len(s.Assets[i].Triangles) == 0 {
-			s.Assets[i].Triangles = nil
-		}
-	}
-	for i := range s.Volumes {
-		if len(s.Volumes[i].Points) == 0 {
-			s.Volumes[i].Points = nil
-		}
-	}
-	sort.Slice(s.Assets, func(i, j int) bool { return s.Assets[i].ID < s.Assets[j].ID })
-	sort.Slice(s.Instances, func(i, j int) bool { return s.Instances[i].ID < s.Instances[j].ID })
-	sort.Slice(s.Volumes, func(i, j int) bool { return s.Volumes[i].ID < s.Volumes[j].ID })
-	sort.Slice(s.Links, func(i, j int) bool { return s.Links[i].ID < s.Links[j].ID })
-	for i := range s.Links {
-		s.Links[i].Profiles = append([]string(nil), s.Links[i].Profiles...)
-		sort.Strings(s.Links[i].Profiles)
-	}
-	return fingerprintScene(s)
-}
+// Fingerprint identifies source content independently of object and asset list
+// order. Triangle and vertex order within an asset remain significant.
+func (s Scene) Fingerprint() (string, error) { return fingerprintScene(s) }
 
 // Resolve validates and transforms all sources. Degenerate triangles are
 // diagnosed and omitted, or rejected in strict mode. Nothing aliases the scene.
@@ -252,25 +224,14 @@ func (s Scene) resolve(origin Vec3, strict bool, options resolveOptions) (Resolv
 	sort.Slice(s.Instances, func(i, j int) bool { return s.Instances[i].ID < s.Instances[j].ID })
 	assets := map[string]Asset{}
 	ids := map[string]bool{}
-	for _, a := range s.Assets {
+	for i := range s.Assets {
+		a := s.Assets[i]
 		if a.ID == "" || ids[a.ID] {
 			return out, fmt.Errorf("geom: duplicate/empty asset %q", a.ID)
 		}
 		ids[a.ID] = true
-		for _, v := range a.Vertices {
-			if !v.Finite() {
-				return out, fmt.Errorf("geom: asset %q has nonfinite vertex", a.ID)
-			}
-		}
-		for _, tr := range a.Triangles {
-			if tr.Area > 63 {
-				return out, fmt.Errorf("geom: area exceeds 63")
-			}
-			for _, idx := range tr.Indices {
-				if uint64(idx) >= uint64(len(a.Vertices)) {
-					return out, fmt.Errorf("geom: asset %q triangle index outside vertices", a.ID)
-				}
-			}
+		if err := validateAsset(&a); err != nil {
+			return out, err
 		}
 		assets[a.ID] = a
 	}
@@ -285,15 +246,8 @@ func (s Scene) resolve(origin Vec3, strict bool, options resolveOptions) (Resolv
 		if !ok {
 			return out, fmt.Errorf("geom: object %q missing asset %q", obj.ID, obj.AssetID)
 		}
-		t := obj.Transform
-		for _, v := range t {
-			if !finite(v) {
-				return out, fmt.Errorf("geom: object %q nonfinite transform", obj.ID)
-			}
-		}
-		det := t.Determinant()
-		if !finite(det) || det == 0 || t[12] != 0 || t[13] != 0 || t[14] != 0 || t[15] != 1 {
-			return out, fmt.Errorf("geom: object %q requires nonsingular affine transform", obj.ID)
+		if err := validateTransform(&obj); err != nil {
+			return out, err
 		}
 		if !obj.Disabled {
 			if len(a.Triangles) > int(^uint(0)>>1)-triangleCapacity {
@@ -340,75 +294,40 @@ func (s Scene) resolve(origin Vec3, strict bool, options resolveOptions) (Resolv
 		if err := validateVolume(v); err != nil {
 			return out, err
 		}
-		if v.ID == "" || ids[v.ID] || !v.Bounds.Valid() || v.Area > 63 {
+		if v.ID == "" || ids[v.ID] {
 			return out, fmt.Errorf("geom: invalid volume %q", v.ID)
 		}
 		ids[v.ID] = true
-		if v.Shape != "box" && v.Shape != "cylinder" && v.Shape != "convex" {
-			return out, fmt.Errorf("geom: unsupported volume shape %q", v.Shape)
-		}
-		if v.Shape == "cylinder" && (!finite(v.Radius) || v.Radius <= 0) {
-			return out, fmt.Errorf("geom: invalid cylinder radius")
-		}
-		// Radius participates in authored identity even for noncylinder volumes.
-		if !finite(v.Radius) {
-			return out, fmt.Errorf("geom: nonfinite volume radius %q", v.ID)
-		}
-		if v.Shape == "convex" && len(v.Points) < 3 {
-			return out, fmt.Errorf("geom: convex volume needs three points")
+		local, err := resolveVolume(v, origin, options.retainMetadata)
+		if err != nil {
+			return out, err
 		}
 		if options.retainMetadata && !v.Disabled {
-			v.Points = append([]Vec3(nil), v.Points...)
-		}
-		for i, p := range v.Points {
-			if !p.Finite() {
-				return out, fmt.Errorf("geom: invalid convex point")
-			}
-			point := sub(p, origin)
-			if !v.Disabled && !point.Finite() {
-				return out, fmt.Errorf("geom: volume %q point transform overflow", v.ID)
-			}
-			if options.retainMetadata && !v.Disabled {
-				v.Points[i] = point
-			}
-		}
-		v.Bounds.Min = sub(v.Bounds.Min, origin)
-		v.Bounds.Max = sub(v.Bounds.Max, origin)
-		if !v.Disabled && !v.Bounds.Valid() {
-			return out, fmt.Errorf("geom: volume %q bounds transform overflow", v.ID)
-		}
-		if options.retainMetadata && !v.Disabled {
-			out.Volumes = append(out.Volumes, v)
+			out.Volumes = append(out.Volumes, local)
 		}
 	}
-	sort.Slice(out.Volumes, func(i, j int) bool {
-		a, b := out.Volumes[i], out.Volumes[j]
-		if a.Priority != b.Priority {
-			return a.Priority < b.Priority
-		}
-		return a.ID < b.ID
-	})
+	sortResolvedVolumes(out.Volumes)
 	ids = map[string]bool{}
 	linkKeys := map[uint32]string{}
 	for _, l := range s.Links {
-		if l.ID == "" || ids[l.ID] || !l.Start.Finite() || !l.End.Finite() || !finite(l.Radius) || l.Radius <= 0 || l.Area > 63 || l.Flags == 0 {
+		if l.ID == "" || ids[l.ID] {
 			return out, fmt.Errorf("geom: invalid link %q", l.ID)
 		}
 		ids[l.ID] = true
+		if err := validateLink(l); err != nil {
+			return out, err
+		}
 		key := LinkKey(l.ID)
 		if prior, ok := linkKeys[key]; ok {
 			return out, fmt.Errorf("geom: runtime link key collision %q and %q", prior, l.ID)
 		}
 		linkKeys[key] = l.ID
-		l.Start = sub(l.Start, origin)
-		l.End = sub(l.End, origin)
-		if !l.Disabled && (!l.Start.Finite() || !l.End.Finite()) {
-			return out, fmt.Errorf("geom: link %q transform overflow", l.ID)
+		local, err := resolveLink(l, origin, options.retainMetadata)
+		if err != nil {
+			return out, err
 		}
 		if options.retainMetadata && !l.Disabled {
-			l.Profiles = append([]string(nil), l.Profiles...)
-			sort.Strings(l.Profiles)
-			out.Links = append(out.Links, l)
+			out.Links = append(out.Links, local)
 		}
 	}
 	sort.Slice(out.Links, func(i, j int) bool { return out.Links[i].ID < out.Links[j].ID })
@@ -423,6 +342,117 @@ func (s Scene) resolve(origin Vec3, strict bool, options resolveOptions) (Resolv
 		}
 	}
 	return out, err
+}
+
+// validateAsset checks one asset's geometry; the caller checks its ID.
+func validateAsset(a *Asset) error {
+	for _, v := range a.Vertices {
+		if !v.Finite() {
+			return fmt.Errorf("geom: asset %q has nonfinite vertex", a.ID)
+		}
+	}
+	for _, tr := range a.Triangles {
+		if tr.Area > 63 {
+			return fmt.Errorf("geom: area exceeds 63")
+		}
+		for _, idx := range tr.Indices {
+			if uint64(idx) >= uint64(len(a.Vertices)) {
+				return fmt.Errorf("geom: asset %q triangle index outside vertices", a.ID)
+			}
+		}
+	}
+	return nil
+}
+
+func validateTransform(obj *Instance) error {
+	t := obj.Transform
+	for _, v := range t {
+		if !finite(v) {
+			return fmt.Errorf("geom: object %q nonfinite transform", obj.ID)
+		}
+	}
+	det := t.Determinant()
+	if !finite(det) || det == 0 || t[12] != 0 || t[13] != 0 || t[14] != 0 || t[15] != 1 {
+		return fmt.Errorf("geom: object %q requires nonsingular affine transform", obj.ID)
+	}
+	return nil
+}
+
+// resolveVolume checks a volume that passed validateVolume and returns it in
+// region-local coordinates. Points are copied only when retain is set and the
+// volume is enabled; otherwise the result still borrows v's points.
+func resolveVolume(v Volume, origin Vec3, retain bool) (Volume, error) {
+	if !v.Bounds.Valid() || v.Area > 63 {
+		return v, fmt.Errorf("geom: invalid volume %q", v.ID)
+	}
+	if v.Shape != "box" && v.Shape != "cylinder" && v.Shape != "convex" {
+		return v, fmt.Errorf("geom: unsupported volume shape %q", v.Shape)
+	}
+	if v.Shape == "cylinder" && (!finite(v.Radius) || v.Radius <= 0) {
+		return v, fmt.Errorf("geom: invalid cylinder radius")
+	}
+	// Radius participates in authored identity even for noncylinder volumes.
+	if !finite(v.Radius) {
+		return v, fmt.Errorf("geom: nonfinite volume radius %q", v.ID)
+	}
+	if v.Shape == "convex" && len(v.Points) < 3 {
+		return v, fmt.Errorf("geom: convex volume needs three points")
+	}
+	retain = retain && !v.Disabled
+	if retain {
+		v.Points = append([]Vec3(nil), v.Points...)
+	}
+	for i, p := range v.Points {
+		if !p.Finite() {
+			return v, fmt.Errorf("geom: invalid convex point")
+		}
+		point := sub(p, origin)
+		if !v.Disabled && !point.Finite() {
+			return v, fmt.Errorf("geom: volume %q point transform overflow", v.ID)
+		}
+		if retain {
+			v.Points[i] = point
+		}
+	}
+	v.Bounds.Min = sub(v.Bounds.Min, origin)
+	v.Bounds.Max = sub(v.Bounds.Max, origin)
+	if !v.Disabled && !v.Bounds.Valid() {
+		return v, fmt.Errorf("geom: volume %q bounds transform overflow", v.ID)
+	}
+	return v, nil
+}
+
+func sortResolvedVolumes(volumes []Volume) {
+	sort.Slice(volumes, func(i, j int) bool {
+		a, b := volumes[i], volumes[j]
+		if a.Priority != b.Priority {
+			return a.Priority < b.Priority
+		}
+		return a.ID < b.ID
+	})
+}
+
+// validateLink checks one link's authored values; the caller checks its ID.
+func validateLink(l Link) error {
+	if !l.Start.Finite() || !l.End.Finite() || !finite(l.Radius) || l.Radius <= 0 || l.Area > 63 || l.Flags == 0 {
+		return fmt.Errorf("geom: invalid link %q", l.ID)
+	}
+	return nil
+}
+
+// resolveLink returns a valid link in region-local coordinates. Profiles are
+// copied and sorted only when retain is set and the link is enabled.
+func resolveLink(l Link, origin Vec3, retain bool) (Link, error) {
+	l.Start = sub(l.Start, origin)
+	l.End = sub(l.End, origin)
+	if !l.Disabled && (!l.Start.Finite() || !l.End.Finite()) {
+		return l, fmt.Errorf("geom: link %q transform overflow", l.ID)
+	}
+	if retain && !l.Disabled {
+		l.Profiles = append([]string(nil), l.Profiles...)
+		sort.Strings(l.Profiles)
+	}
+	return l, nil
 }
 
 func resolveTriangle(asset Asset, obj Instance, origin Vec3, ordinal int) (ResolvedTriangle, bool, error) {

@@ -60,7 +60,11 @@ func TestCheckpointAggregateEncodedSizeBoundary(t *testing.T) {
 
 func TestCheckpointIdentityBoundedBeforeCaptureAndRestore(t *testing.T) {
 	p := checkpointFixture(t)
-	w := &World{scene: p.Scene, config: p.Config, revision: p.Revision}
+	geometry, err := bake.PrepareSource(p.Scene, p.Config.Settings.Origin, p.Config.Strict)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &World{geometry: geometry, config: p.Config, revision: p.Revision}
 	for _, id := range []string{"", strings.Repeat("x", MaxCheckpointIDBytes+1), string([]byte{0xff})} {
 		if blob, err := w.Checkpoint(id); err == nil || blob != nil {
 			t.Fatal("writer accepted invalid checkpoint identity")
