@@ -105,7 +105,7 @@ func TestPreparedSceneStoresCanonicalGeometryOnce(t *testing.T) {
 	if err := prepared.Index().Visit(Bounds{Min: Vec3{-100, -100, -100}, Max: Vec3{100, 100, 100}}, func(ResolvedTriangle) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if len(prepared.assets[0].search().bounds) != 5 || len(prepared.Index().placementIDs) != len(prepared.Objects()) {
+	if len(prepared.assets[0].search().bounds) != 5 || len(prepared.Index().base.entries) != len(prepared.Objects()) {
 		t.Fatal("index expanded shared geometry")
 	}
 	before, _ := prepared.TriangleAt(0)

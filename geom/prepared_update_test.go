@@ -92,9 +92,18 @@ func requireSamePrepared(t *testing.T, step string, got, want *PreparedScene, ra
 		boxes = append(boxes, Bounds{Vec3{x, -20, z}, Vec3{x + 5, 20, z + 5}})
 	}
 	// Queries run first: an adopted scene answers them without resolving all.
+	rebuilt := got.NewIndex()
 	for _, box := range boxes {
-		if !reflect.DeepEqual(visited(t, got, box), visited(t, want, box)) {
+		found := visited(t, got, box)
+		if !reflect.DeepEqual(found, visited(t, want, box)) {
 			t.Fatalf("%s: query %+v differs from a fresh preparation", step, box)
+		}
+		var again []ResolvedTriangle
+		if err := rebuilt.Visit(box, func(tr ResolvedTriangle) error { again = append(again, tr); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(found, again) {
+			t.Fatalf("%s: query %+v differs from an index built from every placement", step, box)
 		}
 	}
 	if !reflect.DeepEqual(got.Source(), want.Source()) {
@@ -159,10 +168,22 @@ func randomTransform(random *rand.Rand) Transform {
 }
 
 func TestPreparedSceneUpdateMatchesFreshPreparation(t *testing.T) {
+	// The second limit makes the placement index outgrow its overlay often.
+	for _, limit := range []int{placementOverlayLimit, 6} {
+		t.Run(fmt.Sprintf("overlay=%d", limit), func(t *testing.T) {
+			defer func(old int) { placementOverlayLimit = old }(placementOverlayLimit)
+			placementOverlayLimit = limit
+			testUpdateMatchesFreshPreparation(t, limit)
+		})
+	}
+}
+
+func testUpdateMatchesFreshPreparation(t *testing.T, limit int) {
 	for _, strict := range []bool{false, true} {
 		for _, adopted := range []bool{false, true} {
 			for _, origin := range []Vec3{{}, {X: 13, Y: -2, Z: 7}} {
 				t.Run(fmt.Sprintf("strict=%v/adopted=%v/origin=%v", strict, adopted, origin.X), func(t *testing.T) {
+					shared, built := 0, 0
 					random := rand.New(rand.NewSource(7))
 					scene := Scene{}
 					for i := 0; i < 5; i++ {
@@ -257,6 +278,20 @@ func TestPreparedSceneUpdateMatchesFreshPreparation(t *testing.T) {
 						if err != nil {
 							t.Fatalf("step %d: %v", step, err)
 						}
+						// Every version but the first derives from one whose index exists.
+						switch index, previous := derived.built.Load(), before.built.Load(); {
+						case index == nil:
+							built++
+							if step != 0 && limit > 100 {
+								t.Fatalf("step %d: the placement index was not derived", step)
+							}
+						case previous == nil || index.base != previous.base:
+							t.Fatalf("step %d: a derived placement index does not share its predecessor's tree", step)
+						case len(index.added)+index.count > limit:
+							t.Fatalf("step %d: the overlay holds %d placements", step, len(index.added)+index.count)
+						default:
+							shared++
+						}
 						scene = applyReference(scene, ch)
 						want, err := scene.Prepare(origin, strict)
 						if err != nil {
@@ -283,6 +318,9 @@ func TestPreparedSceneUpdateMatchesFreshPreparation(t *testing.T) {
 							}
 						}
 						current = derived
+					}
+					if shared < 20 || built == 0 || limit < 100 && built < 5 {
+						t.Fatalf("%d placement indexes were derived and %d built", shared, built)
 					}
 				})
 			}
@@ -453,6 +491,174 @@ func TestIndexSplitMatchesSortedMedian(t *testing.T) {
 					t.Fatalf("%s/%d: query mismatch", pattern, n)
 				}
 			}
+		}
+	}
+}
+
+func indexFixture(t testing.TB, count int) (Scene, *PreparedScene) {
+	t.Helper()
+	random := rand.New(rand.NewSource(41))
+	scene := Scene{Assets: []Asset{updateFixtureAsset("a", random, false), updateFixtureAsset("b", random, false)}}
+	for i := 0; i < count; i++ {
+		scene.Instances = append(scene.Instances, Instance{ID: fmt.Sprintf("object-%03d", i), AssetID: "a", Revision: 1, Transform: randomTransform(random)})
+	}
+	prepared, err := scene.Prepare(Vec3{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return scene, prepared
+}
+
+func TestPlacementIndexIsBuiltWhenItCannotBeDerived(t *testing.T) {
+	defer func(old int) { placementOverlayLimit = old }(placementOverlayLimit)
+	placementOverlayLimit = 8
+	scene, prepared := indexFixture(t, 40)
+	moved := func(from, to int) Changes {
+		var ch Changes
+		for _, obj := range scene.Instances[from:to] {
+			obj.Transform = Translation(Vec3{X: 3, Z: float64(from)})
+			ch.Instances = append(ch.Instances, obj)
+		}
+		return ch
+	}
+	// No index exists yet, so there is none to derive from.
+	next, _, err := prepared.Update(moved(0, 1))
+	if err != nil || next.built.Load() != nil {
+		t.Fatal("a version derived before any index existed has one", err)
+	}
+	base := next.Index().base
+	if len(base.entries) != 40 {
+		t.Fatalf("the index holds %d placements", len(base.entries))
+	}
+	// Four moved placements occupy eight overlay entries, the limit.
+	within, _, err := next.Update(moved(10, 14))
+	if err != nil || within.built.Load() == nil || within.Index().base != base {
+		t.Fatal("a change within the overlay limit built a new tree", err)
+	}
+	if x := within.Index(); x.count != 4 || len(x.added) != 4 {
+		t.Fatalf("overlay = %d gone, %d added", x.count, len(x.added))
+	}
+	over, _, err := within.Update(moved(20, 21))
+	if err != nil || over.built.Load() != nil {
+		t.Fatal("a change beyond the overlay limit was derived", err)
+	}
+	if x := over.Index(); x.base == base || x.count != 0 || len(x.added) != 0 || len(x.base.entries) != 40 {
+		t.Fatal("the rebuilt index is not a tree of every placement")
+	}
+	// Verification changes no placement, so it keeps the index.
+	wrong := &PreparedScene{origin: within.origin, strict: true, assets: within.assets, instances: within.instances}
+	if verified, err := wrong.Verified(context.Background()); err != nil || verified == wrong || verified.built.Load() != nil {
+		t.Fatal("a scene without an index verified into one with it", err)
+	}
+	index := wrong.Index()
+	if verified, err := wrong.Verified(context.Background()); err != nil || verified == wrong || verified.built.Load() != index {
+		t.Fatal("verification dropped the placement index", err)
+	}
+}
+
+func TestPlacementIndexOverlayFollowsDistinctPlacements(t *testing.T) {
+	scene, prepared := indexFixture(t, 40)
+	prepared.Index()
+	current := prepared
+	// One placement swapped back and forth, as a gate does.
+	for step := 0; step < 50; step++ {
+		obj := scene.Instances[17]
+		obj.AssetID = [2]string{"b", "a"}[step%2]
+		next, _, err := current.Update(Changes{Instances: []Instance{obj}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if x := next.built.Load(); x == nil || x.count != 1 || len(x.added) != 1 {
+			t.Fatalf("step %d: one swapped placement is not one gone and one added entry", step)
+		}
+		current = next
+	}
+	// Removed and disabled placements leave the index; a new one enters.
+	disabled := scene.Instances[5]
+	disabled.Disabled = true
+	next, _, err := current.Update(Changes{
+		RemoveInstances: []string{"object-017", "object-030"},
+		Instances:       []Instance{disabled, {ID: "object-0170", AssetID: "b", Revision: 1, Transform: Identity()}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := next.built.Load()
+	if x == nil || x.count != 3 || len(x.added) != 1 || x.added[0].instance.object.ID != "object-0170" {
+		t.Fatalf("overlay after removals = %+v", x)
+	}
+	if !reflect.DeepEqual(x.gone, []uint64{1<<5 | 1<<17 | 1<<30}) {
+		t.Fatalf("gone = %b", x.gone)
+	}
+	if got := current.built.Load(); got.count != 1 || got.gone[0] != 1<<17 || len(got.added) != 1 {
+		t.Fatal("a derivation wrote to its predecessor's index")
+	}
+}
+
+func TestDerivedPlacementIndexesLeaveReadersOfEarlierOnesUndisturbed(t *testing.T) {
+	scene, prepared := indexFixture(t, 120)
+	random := rand.New(rand.NewSource(43))
+	boxes := []Bounds{{Min: Vec3{-1e6, -1e6, -1e6}, Max: Vec3{1e6, 1e6, 1e6}}}
+	for i := 0; i < 16; i++ {
+		x, z := random.Float64()*50-15, random.Float64()*50-15
+		boxes = append(boxes, Bounds{Vec3{x, -20, z}, Vec3{x + 6, 20, z + 6}})
+	}
+	answers := func(p *PreparedScene) [][]ResolvedTriangle {
+		out := make([][]ResolvedTriangle, len(boxes))
+		for i, box := range boxes {
+			if err := p.Index().Visit(box, func(tr ResolvedTriangle) error { out[i] = append(out[i], tr); return nil }); err != nil {
+				t.Error(err)
+			}
+		}
+		return out
+	}
+	versions := []*PreparedScene{prepared}
+	want := [][][]ResolvedTriangle{answers(prepared)}
+	first := want[0]
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if !reflect.DeepEqual(answers(prepared), first) {
+				t.Error("a reader of the first version saw another version's placements")
+				return
+			}
+		}
+	}()
+	current := prepared
+	for step := 0; step < 200; step++ {
+		obj := scene.Instances[random.Intn(len(scene.Instances))]
+		switch random.Intn(3) {
+		case 0:
+			obj.Transform = randomTransform(random)
+		case 1:
+			obj.AssetID = [2]string{"a", "b"}[random.Intn(2)]
+			obj.Transform = randomTransform(random)
+		default:
+			obj = Instance{ID: fmt.Sprintf("%s-%d", obj.ID, step), AssetID: "b", Revision: 1, Transform: randomTransform(random)}
+		}
+		next, _, err := current.Update(Changes{Instances: []Instance{obj}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if next.built.Load() == nil || next.built.Load().base != prepared.built.Load().base {
+			t.Fatalf("step %d: the index was not derived", step)
+		}
+		if step%20 == 0 {
+			versions, want = append(versions, next), append(want, answers(next))
+		}
+		current = next
+	}
+	close(stop)
+	<-done
+	for i, version := range versions {
+		if !reflect.DeepEqual(answers(version), want[i]) {
+			t.Fatalf("version %d answers differently after later derivations", i)
 		}
 	}
 }

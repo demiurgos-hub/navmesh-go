@@ -14,8 +14,9 @@ import (
 // PreparedScene owns validated canonical assets and their placements without
 // retaining a transformed triangle copy for every instance. It is immutable and
 // safe to share. Use Scene.Prepare to construct it and Update to derive the
-// next version: versions share every unchanged asset, its search tree and every
-// unchanged placement, so a change costs time in proportion to what it touches.
+// next version: versions share every unchanged asset, its search tree, every
+// unchanged placement and the tree over the placements, so a change costs time
+// in proportion to what it touches.
 type PreparedScene struct {
 	origin Vec3
 	strict bool
@@ -37,7 +38,8 @@ type PreparedScene struct {
 	first       []int
 	diagnostics []Diagnostic
 	indexOnce   sync.Once
-	index       *PreparedIndex
+	// built is the index once it exists, for the version derived from this one.
+	built atomic.Pointer[PreparedIndex]
 }
 
 // preparedAsset is one immutable asset shared by every version that holds it.
@@ -496,7 +498,8 @@ type UpdateSummary struct {
 // rules and results of preparing the changed scene from scratch. Replacing an
 // asset re-resolves the placements that use it, and removing a used asset is
 // rejected. A placement of an adopted scene is resolved when it is removed or
-// replaced, so its failure to resolve rejects the change.
+// replaced, so its failure to resolve rejects the change. If p's index exists,
+// the result's is derived from it; see Index.
 func (p *PreparedScene) Update(ch Changes) (*PreparedScene, UpdateSummary, error) {
 	var summary UpdateSummary
 	if p == nil {
@@ -508,7 +511,8 @@ func (p *PreparedScene) Update(ch Changes) (*PreparedScene, UpdateSummary, error
 	if err != nil {
 		return nil, summary, err
 	}
-	if summary.Objects, err = next.updateInstances(p, ch, replaced); err != nil {
+	var changed []instanceChange
+	if summary.Objects, changed, err = next.updateInstances(p, ch, replaced); err != nil {
 		return nil, summary, err
 	}
 	if summary.Volumes, err = next.updateVolumes(p, ch); err != nil {
@@ -517,6 +521,7 @@ func (p *PreparedScene) Update(ch Changes) (*PreparedScene, UpdateSummary, error
 	if summary.Links, err = next.updateLinks(p, ch); err != nil {
 		return nil, summary, err
 	}
+	next.inheritIndex(p, changed)
 	return next, summary, nil
 }
 
@@ -636,31 +641,35 @@ func sameTransform(a, b *Transform) bool {
 	return true
 }
 
-func (next *PreparedScene) updateInstances(p *PreparedScene, ch Changes, replaced map[*preparedAsset]*preparedAsset) ([]ObjectChange, error) {
+// instanceChange is one placement leaving the scene, entering it, or both.
+type instanceChange struct{ old, new *preparedInstance }
+
+// updateInstances also returns every placement the change replaces, removes or
+// adds, in ID order, including those whose geometry stays the same.
+func (next *PreparedScene) updateInstances(p *PreparedScene, ch Changes, replaced map[*preparedAsset]*preparedAsset) ([]ObjectChange, []instanceChange, error) {
 	if len(ch.Instances)+len(ch.RemoveInstances)+len(replaced) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	set, err := newChangeSet(ch.RemoveInstances, func(id string) bool { _, ok := findSorted(p.instances, id, instanceKey); return ok })
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	type change struct{ old, new *preparedInstance }
-	var changed []change
+	var changed []instanceChange
 	for id := range set.drop {
 		old, _ := findSorted(p.instances, id, instanceKey)
-		changed = append(changed, change{old: old})
+		changed = append(changed, instanceChange{old: old})
 	}
 	for i := range ch.Instances {
 		obj := ch.Instances[i]
 		if err := set.upsert(obj.ID); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		asset, ok := findSorted(next.assets, obj.AssetID, assetKey)
 		if !ok {
-			return nil, fmt.Errorf("geom: object %q missing asset %q", obj.ID, obj.AssetID)
+			return nil, nil, fmt.Errorf("geom: object %q missing asset %q", obj.ID, obj.AssetID)
 		}
 		if err := validateTransform(&obj); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		record := instanceRecord(&obj)
 		old, exists := findSorted(p.instances, obj.ID, instanceKey)
@@ -670,7 +679,7 @@ func (next *PreparedScene) updateInstances(p *PreparedScene, ch Changes, replace
 		if exists {
 			set.drop[obj.ID] = true
 		}
-		changed = append(changed, change{old, &preparedInstance{object: obj, asset: asset, record: record}})
+		changed = append(changed, instanceChange{old, &preparedInstance{object: obj, asset: asset, record: record}})
 	}
 	if len(replaced) != 0 {
 		for _, old := range p.instances {
@@ -679,10 +688,10 @@ func (next *PreparedScene) updateInstances(p *PreparedScene, ch Changes, replace
 				continue
 			}
 			if asset == nil {
-				return nil, fmt.Errorf("geom: object %q missing asset %q", old.object.ID, old.object.AssetID)
+				return nil, nil, fmt.Errorf("geom: object %q missing asset %q", old.object.ID, old.object.AssetID)
 			}
 			set.drop[old.object.ID] = true
-			changed = append(changed, change{old, &preparedInstance{object: old.object, asset: asset, record: old.record}})
+			changed = append(changed, instanceChange{old, &preparedInstance{object: old.object, asset: asset, record: old.record}})
 		}
 	}
 	// Resolution order is irrelevant to the result; ID order keeps the first
@@ -709,7 +718,7 @@ func (next *PreparedScene) updateInstances(p *PreparedScene, ch Changes, replace
 		if c.old != nil && !c.old.object.Disabled {
 			r := c.old.resolve(p.origin, p.strict)
 			if r.err != nil {
-				return nil, r.err
+				return nil, nil, r.err
 			}
 			next.capacity -= len(c.old.asset.Triangles)
 			if r.count != 0 {
@@ -719,12 +728,12 @@ func (next *PreparedScene) updateInstances(p *PreparedScene, ch Changes, replace
 		}
 		if c.new != nil && !c.new.object.Disabled {
 			if len(c.new.asset.Triangles) > math.MaxInt-next.capacity {
-				return nil, fmt.Errorf("geom: resolved triangle count overflow")
+				return nil, nil, fmt.Errorf("geom: resolved triangle count overflow")
 			}
 			next.capacity += len(c.new.asset.Triangles)
 			r := c.new.resolve(p.origin, p.strict)
 			if r.err != nil {
-				return nil, r.err
+				return nil, nil, r.err
 			}
 			if r.count != 0 {
 				object.After = &ResolvedObject{object.ID, r.count, r.bounds, r.signature}
@@ -736,7 +745,7 @@ func (next *PreparedScene) updateInstances(p *PreparedScene, ch Changes, replace
 		}
 	}
 	next.instances = splice(p.instances, upserts, set.drop, instanceKey)
-	return objects, nil
+	return objects, changed, nil
 }
 
 func changeID(old, new *preparedInstance) string {
@@ -985,8 +994,10 @@ func (p *PreparedScene) Verified(ctx context.Context) (*PreparedScene, error) {
 	if sum == p.resolved {
 		return p, nil
 	}
-	return &PreparedScene{origin: p.origin, strict: p.strict, assets: p.assets, instances: p.instances, volumes: p.volumes, links: p.links,
-		localVolumes: p.localVolumes, localLinks: p.localLinks, linkKeys: p.linkKeys, source: p.source, resolved: sum, capacity: p.capacity}, nil
+	next := &PreparedScene{origin: p.origin, strict: p.strict, assets: p.assets, instances: p.instances, volumes: p.volumes, links: p.links,
+		localVolumes: p.localVolumes, localLinks: p.localLinks, linkKeys: p.linkKeys, source: p.source, resolved: sum, capacity: p.capacity}
+	next.inheritIndex(p, nil)
+	return next, nil
 }
 
 // all resolves every placement once and derives the whole-scene triangle
@@ -1081,78 +1092,6 @@ func (p *PreparedScene) TriangleAt(index int) (ResolvedTriangle, bool) {
 	}
 	tr, _, _ := resolveTriangle(instance.asset.Asset, instance.object, p.origin, ordinal)
 	return tr, true
-}
-
-// PreparedIndex is a small spatial index over one version's placements. It
-// uses each asset's shared local index, owns no flattened transformed geometry
-// and is safe for concurrent queries.
-type PreparedIndex struct {
-	source       *PreparedScene
-	placements   *Index
-	placementIDs []int
-}
-
-// Index returns this version's spatial acceleration, constructed on first use
-// and then shared. Asset trees are built when a query first reaches the asset.
-func (p *PreparedScene) Index() *PreparedIndex {
-	if p == nil {
-		return &PreparedIndex{}
-	}
-	p.indexOnce.Do(func() { p.index = p.NewIndex() })
-	return p.index
-}
-
-// NewIndex constructs spatial acceleration for this immutable prepared scene.
-// Prefer Index, which constructs it once. A placement that is not yet resolved
-// is indexed by its transformed asset bounds, which enclose its triangles.
-func (p *PreparedScene) NewIndex() *PreparedIndex {
-	x := &PreparedIndex{source: p}
-	if p == nil {
-		return x
-	}
-	var placements []Bounds
-	for i, instance := range p.instances {
-		if instance.object.Disabled || len(instance.asset.Triangles) == 0 {
-			continue
-		}
-		var box Bounds
-		if r := &instance.result; instance.ready.Load() && r.err == nil {
-			if r.count == 0 {
-				continue
-			}
-			box = r.bounds
-		} else {
-			box = transformedBounds(instance.asset.bounds, instance.object.Transform, p.origin)
-		}
-		placements = append(placements, box)
-		x.placementIDs = append(x.placementIDs, i)
-	}
-	x.placements = newBoundsIndex(placements)
-	return x
-}
-
-// Visit calls visit for exactly the triangles whose transformed bounds intersect
-// box, in Resolve's source order. The first callback error stops the query.
-func (x *PreparedIndex) Visit(box Bounds, visit func(ResolvedTriangle) error) error {
-	if x == nil || x.source == nil {
-		return nil
-	}
-	p := x.source
-	for _, id := range x.placements.Query(box) {
-		instance := p.instances[x.placementIDs[id]]
-		candidates := instance.asset.search().query(func(local Bounds) bool {
-			return transformedBounds(local, instance.object.Transform, p.origin).Intersects(box)
-		})
-		for _, ordinal := range candidates {
-			tr, valid, _ := resolveTriangle(instance.asset.Asset, instance.object, p.origin, ordinal)
-			if valid && tr.Bounds.Intersects(box) {
-				if err := visit(tr); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
 }
 
 // Outward-rounded interval operations conservatively enclose Transform.Point,

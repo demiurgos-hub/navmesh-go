@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- A source derived by `PreparedSource.Update` / `geom.PreparedScene.Update`
+  derives its placement index from its predecessor's instead of building a
+  tree over every placement on its first build. The derived index shares the
+  tree and holds the changed placements beside it; a new tree is built only
+  when the predecessor had none or more than about a thousand placements have
+  changed since the last one. Tiles are byte-identical: the index only selects
+  candidate placements, in ID order as before. `geom.PreparedScene.NewIndex`
+  still builds an independent index from every placement.
+
 - `Snapshot.RebuildColumns` costs what the replaced columns and their
   neighbours cost, plus one small table entry per tile, instead of assembling
   every tile again. The new snapshot shares each unchanged runtime tile with

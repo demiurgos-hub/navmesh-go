@@ -86,7 +86,8 @@ unknown fields and writes a completed bundle through a temporary file.
    build still validates its configuration and owns its outputs. Its `Update`
    method derives the source after a change: unchanged assets, their indexes
    and unchanged placements are shared, so only the changed elements are
-   validated, transformed and hashed.
+   validated, transformed and hashed. The index of placements is derived from
+   the previous source's too, once a build has constructed it.
    Tiles are independent, so a build can use several processors: set
    `Config.Workers` to the number of goroutines it may bake tiles and resolve
    placements on. They are joined before the build returns, and the bundle is

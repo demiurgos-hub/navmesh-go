@@ -30,6 +30,16 @@ fingerprints are sums of per-element hashes, so they are updated from the
 changed elements too. The result equals preparing the changed scene from
 scratch: same fingerprints, diagnostics, rasterization order and tile bytes.
 
+The placement index is derived as well, once a build has constructed one. A
+derived index shares its predecessor's tree and lists beside it the placements
+that entered the scene since and those that left it. Only a source whose
+predecessor was never built from, or whose list would pass about a thousand
+entries, constructs a tree of every placement again on its next build. An index
+selects candidate placements in ID order and every triangle is still tested
+exactly, so neither the shape of the tree nor the list can change a tile. A
+tree keeps the placements removed since it was built alive until the next one
+replaces it.
+
 `bake.PrepareAdoptedSource` prepares the source of an already baked bundle from
 that bundle's resolved fingerprint. It validates assets, references and
 transforms and hashes the assets, but transforms no triangle: a placement is

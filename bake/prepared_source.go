@@ -73,8 +73,9 @@ func newPreparedSource(geometry *geom.PreparedScene, origin geom.Vec3, strict bo
 }
 
 // Update returns the source after the changes and what they changed; s is
-// unchanged and stays valid. Unchanged assets, their spatial indexes and
-// unchanged placements are shared, so the cost follows the changed elements.
+// unchanged and stays valid. Unchanged assets, their spatial indexes, unchanged
+// placements and the placement index are shared, so the cost follows the
+// changed elements.
 func (s *PreparedSource) Update(changes geom.Changes) (*PreparedSource, geom.UpdateSummary, error) {
 	if s == nil || s.data == nil {
 		return nil, geom.UpdateSummary{}, fmt.Errorf("bake: uninitialized prepared source")
@@ -190,7 +191,9 @@ func (s *PreparedSource) TriangleAt(index int) (geom.ResolvedTriangle, bool) {
 // the complete region. Origin must match bit-for-bit, including signed zero,
 // and Strict must match. Every build still validates its configuration, limits,
 // precision and output artifact. Results independently own all public arrays.
-// The first nonempty build indexes the placements once, and a tile builds the
+// The first nonempty build indexes the placements once, unless the source was
+// derived by Update from one that had been built from, in which case it has
+// that source's index with the changed placements beside it. A tile builds the
 // local index of each asset it reaches the first time any build reaches it.
 // Both are synchronous; cancellation is checked around the placement index.
 // With c.Workers above one, that many goroutines bake the tiles and are joined
