@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- A build can use several processors. `bake.Config.Workers` is the number of
+  goroutines `BuildTiles` bakes tiles on and `bake.PrepareSourceConcurrent` /
+  `geom.Scene.PrepareConcurrent` resolve placements on; all are joined before
+  the call returns. Bundles, fingerprints, diagnostics and the reported error
+  are those of the sequential build, which zero or one still selects. The
+  count is left out of the settings fingerprint and is never serialized.
+  `dynamic.New` bakes on its configuration's count and `World.SetWorkers`
+  changes it for later `Prepare` calls; `dynamic.Restore` bakes on the calling
+  goroutine. `navmesh-bake` gains `-workers`, which defaults to every
+  processor.
+
 - A source change now costs time in proportion to the objects it touches
   instead of to the scene. `bake.PreparedSource.Update` and
   `geom.PreparedScene.Update` derive the next source from the previous one,

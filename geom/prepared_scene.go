@@ -193,7 +193,15 @@ type ResolvedObject struct {
 // diagnostics and fingerprints. Transformation and hashing run once; only shared
 // source arrays, placement metadata and omission diagnostics are retained.
 func (s Scene) Prepare(origin Vec3, strict bool) (*PreparedScene, error) {
-	return s.prepare(origin, strict, nil)
+	return s.prepare(origin, strict, nil, 1)
+}
+
+// PrepareConcurrent is Prepare transforming and hashing placements on up to
+// workers goroutines, all joined before it returns. Placements resolve
+// independently and the fingerprint is a sum, so the prepared scene and any
+// error are exactly those of Prepare.
+func (s Scene) PrepareConcurrent(origin Vec3, strict bool, workers int) (*PreparedScene, error) {
+	return s.prepare(origin, strict, nil, workers)
 }
 
 // PrepareAdopted validates and copies a scene whose resolved fingerprint is
@@ -207,10 +215,10 @@ func (s Scene) PrepareAdopted(origin Vec3, strict bool, resolvedFingerprint stri
 	if err != nil {
 		return nil, err
 	}
-	return s.prepare(origin, strict, &sum)
+	return s.prepare(origin, strict, &sum, 1)
 }
 
-func (s Scene) prepare(origin Vec3, strict bool, adopted *digestSum) (*PreparedScene, error) {
+func (s Scene) prepare(origin Vec3, strict bool, adopted *digestSum, workers int) (*PreparedScene, error) {
 	if !origin.Finite() {
 		return nil, fmt.Errorf("geom: invalid origin")
 	}
@@ -259,6 +267,9 @@ func (s Scene) prepare(origin Vec3, strict bool, adopted *digestSum) (*PreparedS
 		p.source.add(instance.record)
 	}
 	if adopted == nil {
+		resolveConcurrently(p.instances, origin, strict, workers)
+		// Each resolution is computed once, here or above; this loop fixes the
+		// order of the sum and of the reported error.
 		for _, instance := range p.instances {
 			r := instance.resolve(origin, strict)
 			if r.err != nil {
@@ -297,6 +308,40 @@ func (s Scene) prepare(origin Vec3, strict bool, adopted *digestSum) (*PreparedS
 		p.resolved = *adopted
 	}
 	return p, nil
+}
+
+// resolveConcurrently resolves placements ahead of the caller's ordered pass
+// on up to workers goroutines and joins them. It stops handing out work once a
+// placement fails; the ordered pass resolves whatever is left and reports the
+// first failure in ID order.
+func resolveConcurrently(instances []*preparedInstance, origin Vec3, strict bool, workers int) {
+	if workers > len(instances) {
+		workers = len(instances)
+	}
+	if workers <= 1 {
+		return
+	}
+	var (
+		next   atomic.Int64
+		failed atomic.Bool
+		wg     sync.WaitGroup
+	)
+	for n := 0; n < workers; n++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !failed.Load() {
+				i := next.Add(1) - 1
+				if i >= int64(len(instances)) {
+					return
+				}
+				if instances[i].resolve(origin, strict).err != nil {
+					failed.Store(true)
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func cloneAsset(a Asset) Asset {

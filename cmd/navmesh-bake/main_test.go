@@ -22,7 +22,7 @@ func TestSourceToArtifactAndFailedWritePreservesPrevious(t *testing.T) {
 	if e = os.WriteFile(in, doc, 0600); e != nil {
 		t.Fatal(e)
 	}
-	if e = run(in, out); e != nil {
+	if e = run(in, out, 2); e != nil {
 		t.Fatal(e)
 	}
 	before, e := os.ReadFile(out)
@@ -36,7 +36,7 @@ func TestSourceToArtifactAndFailedWritePreservesPrevious(t *testing.T) {
 	if e = os.WriteFile(in, []byte(`{"Unknown":1}`), 0600); e != nil {
 		t.Fatal(e)
 	}
-	if e = run(in, out); e == nil {
+	if e = run(in, out, 2); e == nil {
 		t.Fatal("unknown source field accepted")
 	}
 	after, e := os.ReadFile(out)

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 
 	"github.com/demiurgos-hub/navmesh-go/artifact"
 	"github.com/demiurgos-hub/navmesh-go/bake"
@@ -26,17 +27,18 @@ type request struct {
 func main() {
 	input := flag.String("in", "", "JSON source/configuration file")
 	output := flag.String("out", "", "portable navigation bundle")
+	workers := flag.Int("workers", runtime.GOMAXPROCS(0), "goroutines to bake on; the bundle does not depend on it")
 	flag.Parse()
 	if *input == "" || *output == "" {
-		fmt.Fprintln(os.Stderr, "usage: navmesh-bake -in scene.json -out world.nav")
+		fmt.Fprintln(os.Stderr, "usage: navmesh-bake -in scene.json -out world.nav [-workers n]")
 		os.Exit(2)
 	}
-	if err := run(*input, *output); err != nil {
+	if err := run(*input, *output, *workers); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
-func run(input, output string) error {
+func run(input, output string, workers int) error {
 	f, err := os.Open(input)
 	if err != nil {
 		return err
@@ -61,6 +63,7 @@ func run(input, output string) error {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
+	req.Config.Workers = workers
 	result, err := bake.Build(ctx, req.Scene, req.Config)
 	if err != nil {
 		return err

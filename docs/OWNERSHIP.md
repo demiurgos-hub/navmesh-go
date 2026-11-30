@@ -55,7 +55,21 @@ requests an automatic monotonic revision; an explicit stale revision is rejected
 Repeating the same object is idempotent. The union of old/new influence bounds
 selects padded dirty tile columns, including vertical clearance for exclusions.
 Repeated changes coalesce by tile identity. Dirty state is bounded by the fixed
-region's maximum 65,536 columns. The library schedules no goroutines.
+region's maximum 65,536 columns. The library schedules no goroutines of its
+own: `Apply`, `Prepare` and every query run on the caller.
+
+A build with `bake.Config.Workers` above one is the exception the host asks
+for. `BuildTiles` then bakes tiles on that many goroutines, and
+`PrepareSourceConcurrent` (which `bake.BuildTiles` and `dynamic.New` use)
+resolves placements on them. Every goroutine is joined before the call
+returns, each owns its scratch buffers, and all of them only read the prepared
+source, whose lazy asset indexes are built once under their own guards. Tiles
+are written to their place in key order, so the bundle is byte-identical for
+every count, and a failed build reports the first failing tile in key order as
+the sequential build does. Only a cancellation can surface from another tile.
+A panic in a build goroutine is raised again on the caller. The count is not
+part of the settings fingerprint, a checkpoint or any other serialized form;
+`dynamic.Restore` therefore bakes on the calling goroutine.
 
 `Apply` validates and resolves only the changed elements and takes the changed
 source bounds from their old and new resolved summaries, so its cost follows

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -29,14 +30,13 @@ func benchGrid(id string, n int, size, y float64) geom.Asset {
 	return a
 }
 
-// largeWorld is a source the size of a streamed game map: two terrains of a
+// largeScene is a source the size of a streamed game map: two terrains of a
 // million triangles, a hundred props of ten thousand, and thirty thousand
-// placements over two kilometers, of which a 32 m region is baked. It is
-// adopted, so nothing but the benchmarked change resolves any placement.
-func largeWorld(b *testing.B) (*dynamic.World, geom.Instance, geom.Instance) {
-	b.Helper()
+// placements over two kilometers. The gate placement has a closed and an open
+// state; the scene holds the closed one.
+func largeScene() (scene geom.Scene, closed, open geom.Instance) {
 	random := rand.New(rand.NewSource(1))
-	scene := geom.Scene{Assets: []geom.Asset{benchGrid("terrain-0", 707, 2000, 0), benchGrid("terrain-1", 707, 2000, -40)}}
+	scene = geom.Scene{Assets: []geom.Asset{benchGrid("terrain-0", 707, 2000, 0), benchGrid("terrain-1", 707, 2000, -40)}}
 	scene.Instances = []geom.Instance{{ID: "terrain-0", AssetID: "terrain-0", Transform: geom.Identity()}, {ID: "terrain-1", AssetID: "terrain-1", Transform: geom.Identity()}}
 	for i := 0; i < 100; i++ {
 		scene.Assets = append(scene.Assets, benchGrid(fmt.Sprintf("prop-%03d", i), 70, 2+random.Float64()*4, .5))
@@ -48,15 +48,28 @@ func largeWorld(b *testing.B) (*dynamic.World, geom.Instance, geom.Instance) {
 		}
 		scene.Instances = append(scene.Instances, geom.Instance{ID: fmt.Sprintf("prop-%05d", i), AssetID: fmt.Sprintf("prop-%03d", i%100), Transform: geom.Translation(geom.Vec3{X: x, Z: z})})
 	}
-	closed := geom.Instance{ID: "gate", AssetID: "prop-000", Transform: geom.Translation(geom.Vec3{X: 3, Z: 3})}
-	open := geom.Instance{ID: "gate", AssetID: "prop-001", Transform: geom.Translation(geom.Vec3{X: 3, Z: 3})}
+	closed = geom.Instance{ID: "gate", AssetID: "prop-000", Transform: geom.Translation(geom.Vec3{X: 3, Z: 3})}
+	open = geom.Instance{ID: "gate", AssetID: "prop-001", Transform: geom.Translation(geom.Vec3{X: 3, Z: 3})}
 	scene.Instances = append(scene.Instances, closed)
-	c := bake.DefaultConfig("large", geom.Bounds{Min: geom.Vec3{X: -16, Y: -2, Z: -16}, Max: geom.Vec3{X: 16, Y: 6, Z: 16}})
-	c.Settings.CellSize, c.Settings.TileSize, c.Strict = .25, 32, true
-	// Revisions are part of the source fingerprint; the world assigns one.
+	// Revisions are part of the source fingerprint; a dynamic world assigns one.
 	for i := range scene.Instances {
 		scene.Instances[i].Revision = 1
 	}
+	return scene, closed, open
+}
+
+func largeConfig(half float64) bake.Config {
+	c := bake.DefaultConfig("large", geom.Bounds{Min: geom.Vec3{X: -half, Y: -2, Z: -half}, Max: geom.Vec3{X: half, Y: 6, Z: half}})
+	c.Settings.CellSize, c.Settings.TileSize, c.Strict = .25, 32, true
+	return c
+}
+
+// largeWorld bakes a 32 m region of largeScene. It is adopted, so nothing but
+// the benchmarked change resolves any placement.
+func largeWorld(b *testing.B) (*dynamic.World, geom.Instance, geom.Instance) {
+	b.Helper()
+	scene, closed, open := largeScene()
+	c := largeConfig(16)
 	source, err := bake.PrepareAdoptedSource(scene, c.Settings.Origin, c.Strict, strings.Repeat("0", 64))
 	if err != nil {
 		b.Fatal(err)
@@ -102,4 +115,32 @@ func BenchmarkApplySmallChange(b *testing.B) {
 			}
 		}
 	})
+}
+
+// BenchmarkBuildTilesWorkers bakes the 1024 tiles of a 256 m region of
+// largeScene on one goroutine and on every processor. The source is adopted
+// and a first build indexes the assets the region reaches, so each op is the
+// tile bake alone.
+func BenchmarkBuildTilesWorkers(b *testing.B) {
+	scene, _, _ := largeScene()
+	c := largeConfig(128)
+	source, err := bake.PrepareAdoptedSource(scene, c.Settings.Origin, c.Strict, strings.Repeat("0", 64))
+	if err != nil {
+		b.Fatal(err)
+	}
+	c.Workers = runtime.GOMAXPROCS(0)
+	if _, err = source.BuildTiles(context.Background(), c, nil); err != nil {
+		b.Fatal(err)
+	}
+	for _, workers := range []int{1, runtime.GOMAXPROCS(0)} {
+		b.Run(fmt.Sprintf("workers=%d", workers), func(b *testing.B) {
+			c.Workers = workers
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := source.BuildTiles(context.Background(), c, nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

@@ -28,6 +28,12 @@ type Config struct {
 	// MaxDetailSamplesPerTile bounds detail sampling work; zero uses Recast's default.
 	MaxDetailSamplesPerTile int
 	AreaFlags               [64]uint16
+	// Workers is the number of goroutines a build may bake tiles and resolve
+	// placements on; zero or one builds on the calling goroutine alone. Every
+	// goroutine is joined before the build returns, and the result does not
+	// depend on the count. It is the running host's choice, so it is left out
+	// of the settings fingerprint and of every serialized form.
+	Workers int `json:"-"`
 }
 
 // TileDiagnostic records stage warnings and elapsed tile time.
@@ -91,6 +97,9 @@ func (c Config) Validate() error {
 	if c.MaxTiles < 0 || c.MaxTrianglesPerTile < 0 || c.MaxDetailSamplesPerTile < 0 {
 		return fmt.Errorf("bake: invalid resource limit")
 	}
+	if c.Workers < 0 {
+		return fmt.Errorf("bake: negative worker count")
+	}
 	return nil
 }
 
@@ -111,7 +120,7 @@ func BuildTiles(ctx context.Context, scene geom.Scene, c Config, keys []artifact
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	prepared, err := PrepareSource(scene, c.Settings.Origin, c.Strict)
+	prepared, err := PrepareSourceConcurrent(scene, c.Settings.Origin, c.Strict, c.Workers)
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +177,7 @@ func tileBounds(c Config, key artifact.TileKey, clearance artifact.VoxelClearanc
 	return geom.Bounds{Min: geom.Vec3{X: s.Origin.X + float64(key.X)*tw - padding, Y: s.Bounds.Min.Y, Z: s.Origin.Z + float64(key.Z)*tw - padding}, Max: geom.Vec3{X: s.Origin.X + (float64(key.X)+1)*tw + padding, Y: s.Bounds.Max.Y, Z: s.Origin.Z + (float64(key.Z)+1)*tw + padding}}
 }
 func buildTile(ctx context.Context, r geom.Resolved, index *geom.Index, c Config, key artifact.TileKey, links []geom.Link) (artifact.Tile, TileDiagnostic, error) {
-	return buildTileGeometry(ctx, r.Volumes, func(box geom.Bounds, visit func(geom.ResolvedTriangle) error) error {
+	return buildTileGeometry(ctx, new(tileScratch), r.Volumes, func(box geom.Bounds, visit func(geom.ResolvedTriangle) error) error {
 		for _, i := range index.Query(box) {
 			if err := visit(r.Triangles[i]); err != nil {
 				return err
@@ -178,7 +187,15 @@ func buildTile(ctx context.Context, r geom.Resolved, index *geom.Index, c Config
 	}, c, key, links)
 }
 
-func buildTileGeometry(ctx context.Context, volumes []geom.Volume, query func(geom.Bounds, func(geom.ResolvedTriangle) error) error, c Config, key artifact.TileKey, links []geom.Link) (artifact.Tile, TileDiagnostic, error) {
+// tileScratch holds the source triangles collected for one tile. One goroutine
+// reuses it across its tiles: recast.Build reads these arrays and retains none.
+type tileScratch struct {
+	verts []float32
+	tris  []int
+	areas []uint8
+}
+
+func buildTileGeometry(ctx context.Context, scratch *tileScratch, volumes []geom.Volume, query func(geom.Bounds, func(geom.ResolvedTriangle) error) error, c Config, key artifact.TileKey, links []geom.Link) (artifact.Tile, TileDiagnostic, error) {
 	tile := artifact.Tile{Key: key, Revision: c.Revision, Empty: true}
 	diag := TileDiagnostic{Key: key}
 	if err := ctx.Err(); err != nil {
@@ -196,9 +213,9 @@ func buildTileGeometry(ctx context.Context, volumes []geom.Volume, query func(ge
 	border := radius + 3
 	size := int(s.TileSize) + 2*border
 	cfg := recast.Config{Width: size, Height: size, TileSize: int(s.TileSize), BorderSize: border, Cs: float32(s.CellSize), Ch: float32(s.CellHeight), Bmin: vec(box.Min), Bmax: vec(box.Max), WalkableSlopeAngle: float32(c.Profile.MaxSlope), WalkableHeight: clearance.Height, WalkableClimb: clearance.Climb, WalkableRadius: radius, MaxEdgeLen: int(s.MaxEdgeLength), MaxSimplificationError: float32(s.MaxSimplificationError), MinRegionArea: int(s.MinRegionArea), MergeRegionArea: int(s.MergeRegionArea), MaxVertsPerPoly: 6, DetailSampleDist: float32(s.DetailSampleDistance), DetailSampleMaxError: float32(s.DetailSampleMaxError)}
-	var verts []float32
-	var tris []int
-	var areas []uint8
+	verts, tris, areas := scratch.verts[:0], scratch.tris[:0], scratch.areas[:0]
+	// The buffers keep their growth even when the tile fails.
+	defer func() { scratch.verts, scratch.tris, scratch.areas = verts, tris, areas }()
 	maxTri := c.MaxTrianglesPerTile
 	if maxTri == 0 {
 		maxTri = 1 << 20

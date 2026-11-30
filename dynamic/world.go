@@ -87,7 +87,9 @@ func ownedScene(scene geom.Scene) (geom.Scene, error) {
 	return scene, normalizeRevisions(nil, &changes)
 }
 
-// New bakes and validates initial source geometry synchronously.
+// New bakes and validates initial source geometry synchronously, on
+// config.Workers goroutines when that is above one. The count stays with the
+// world for later builds; SetWorkers changes it.
 func New(ctx context.Context, scene geom.Scene, config bake.Config) (*World, error) {
 	scene, err := ownedScene(scene)
 	if err != nil {
@@ -102,7 +104,7 @@ func New(ctx context.Context, scene geom.Scene, config bake.Config) (*World, err
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	geometry, err := bake.PrepareSource(scene, config.Settings.Origin, config.Strict)
+	geometry, err := bake.PrepareSourceConcurrent(scene, config.Settings.Origin, config.Strict, config.Workers)
 	if err != nil {
 		return nil, err
 	}
@@ -213,6 +215,20 @@ func (w *World) VerifySource(ctx context.Context) error {
 	w.prepared = nil
 	w.invalidateSafetyLocked()
 	w.state = Pending
+	return nil
+}
+
+// SetWorkers sets how many goroutines later Prepare calls bake on, as
+// bake.Config.Workers does for New; zero or one bakes on the calling goroutine.
+// A build in progress keeps the count it started with. A host can bake a world
+// on every processor before its tick starts and rebuild on fewer afterwards.
+func (w *World) SetWorkers(n int) error {
+	if n < 0 {
+		return errors.New("dynamic: negative worker count")
+	}
+	w.mu.Lock()
+	w.config.Workers = n
+	w.mu.Unlock()
 	return nil
 }
 

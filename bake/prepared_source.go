@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/demiurgos-hub/navmesh-go/artifact"
@@ -39,7 +40,14 @@ type preparedSourceData struct {
 // index or navigation mesh. Later scene mutations cannot affect the result.
 // Resolution is synchronous; large scenes should be prepared off the tick.
 func PrepareSource(scene geom.Scene, origin geom.Vec3, strict bool) (*PreparedSource, error) {
-	geometry, err := scene.Prepare(origin, strict)
+	return PrepareSourceConcurrent(scene, origin, strict, 1)
+}
+
+// PrepareSourceConcurrent is PrepareSource resolving placements on up to
+// workers goroutines, all joined before it returns. The result and any error
+// are those of PrepareSource.
+func PrepareSourceConcurrent(scene geom.Scene, origin geom.Vec3, strict bool, workers int) (*PreparedSource, error) {
+	geometry, err := scene.PrepareConcurrent(origin, strict, workers)
 	if err != nil {
 		return nil, err
 	}
@@ -185,6 +193,10 @@ func (s *PreparedSource) TriangleAt(index int) (geom.ResolvedTriangle, bool) {
 // The first nonempty build indexes the placements once, and a tile builds the
 // local index of each asset it reaches the first time any build reaches it.
 // Both are synchronous; cancellation is checked around the placement index.
+// With c.Workers above one, that many goroutines bake the tiles and are joined
+// before the call returns. The bundle, its tile order and the reported error
+// are those of the sequential build: the error of the first failing tile in
+// key order. Only a cancellation can surface from a different tile.
 func (s *PreparedSource) BuildTiles(ctx context.Context, c Config, keys []artifact.TileKey) (*Result, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("bake: nil context")
@@ -249,15 +261,33 @@ func (s *PreparedSource) BuildTiles(ctx context.Context, c Config, keys []artifa
 	r := &Result{Bundle: artifact.Bundle{WorldID: c.WorldID, Revision: c.Revision, Profile: c.Profile, Settings: c.Settings,
 		SourceFingerprint: data.source, ResolvedFingerprint: data.resolved,
 		SettingsFingerprint: fingerprint, Links: copySourceLinks(data.links)}, Sources: append([]geom.Diagnostic(nil), data.diagnostics...)}
-	for _, key := range keys {
+	if len(keys) > 0 {
+		r.Bundle.Tiles = make([]artifact.Tile, len(keys))
+		r.Diagnostics = make([]TileDiagnostic, len(keys))
+	}
+	build := func(scratch *tileScratch, i int) error {
 		start := time.Now()
-		t, d, e := buildTileGeometry(ctx, data.volumes, data.index.Visit, c, key, data.links)
+		t, d, e := buildTileGeometry(ctx, scratch, data.volumes, data.index.Visit, c, keys[i], data.links)
 		if e != nil {
-			return nil, fmt.Errorf("bake: tile %v: %w", key, e)
+			return fmt.Errorf("bake: tile %v: %w", keys[i], e)
 		}
 		d.Duration = time.Since(start)
-		r.Bundle.Tiles = append(r.Bundle.Tiles, t)
-		r.Diagnostics = append(r.Diagnostics, d)
+		r.Bundle.Tiles[i], r.Diagnostics[i] = t, d
+		return nil
+	}
+	workers := c.Workers
+	if workers > len(keys) {
+		workers = len(keys)
+	}
+	if workers <= 1 {
+		scratch := new(tileScratch)
+		for i := range keys {
+			if err := build(scratch, i); err != nil {
+				return nil, err
+			}
+		}
+	} else if err := buildConcurrently(workers, len(keys), build); err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -266,4 +296,58 @@ func (s *PreparedSource) BuildTiles(ctx context.Context, c Config, keys []artifa
 		return nil, err
 	}
 	return r, nil
+}
+
+// buildConcurrently runs build for every index below count on workers
+// goroutines, each with its own scratch, and joins them. It returns the error
+// of the lowest failing index. Indices are handed out in increasing order and
+// a goroutine stops once it draws one above a failure, so every index below
+// the lowest failure has run: the result is the sequential loop's whenever
+// build is deterministic. A panic is raised again on the calling goroutine.
+func buildConcurrently(workers, count int, build func(scratch *tileScratch, i int) error) error {
+	var (
+		next   atomic.Int64
+		failed atomic.Int64
+		mu     sync.Mutex
+		first  error
+		panics any
+		wg     sync.WaitGroup
+	)
+	failed.Store(int64(count))
+	fail := func(i int64, err error, panicked any) {
+		mu.Lock()
+		defer mu.Unlock()
+		if i < failed.Load() {
+			failed.Store(i)
+			first, panics = err, panicked
+		}
+	}
+	for n := 0; n < workers; n++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			scratch := new(tileScratch)
+			for {
+				i := next.Add(1) - 1
+				if i >= int64(count) || i > failed.Load() {
+					return
+				}
+				func() {
+					defer func() {
+						if p := recover(); p != nil {
+							fail(i, nil, p)
+						}
+					}()
+					if err := build(scratch, int(i)); err != nil {
+						fail(i, err, nil)
+					}
+				}()
+			}
+		}()
+	}
+	wg.Wait()
+	if panics != nil {
+		panic(panics)
+	}
+	return first
 }

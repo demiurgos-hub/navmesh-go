@@ -87,6 +87,12 @@ unknown fields and writes a completed bundle through a temporary file.
    method derives the source after a change: unchanged assets, their indexes
    and unchanged placements are shared, so only the changed elements are
    validated, transformed and hashed.
+   Tiles are independent, so a build can use several processors: set
+   `Config.Workers` to the number of goroutines it may bake tiles and resolve
+   placements on. They are joined before the build returns, and the bundle is
+   byte-identical for every count. Zero or one builds on the calling goroutine.
+   The `navmesh-bake` command uses every processor unless `-workers` says
+   otherwise.
 3. Persist with `artifact.Encode`; load with bounded `artifact.Decode` and
    `navmesh.NewSnapshot`. Artifacts store explicit construction data,
    fingerprints, settings and tile identities, not native pointer layouts.
@@ -120,7 +126,11 @@ unknown fields and writes a completed bundle through a temporary file.
    stable desired geometry and streaming intent, then rebuild before making
    agents ready. Runtime polygon references are not durable identities.
 
-The library starts no worker pool and owns no engine tick. Hosts bound queues,
+The library keeps no worker pool and owns no engine tick: the only goroutines
+it starts are those a build is given through `Config.Workers`, and they end
+with that build. `dynamic.World` builds on the count of its configuration;
+`World.SetWorkers` changes it, so a host can bake on every processor before its
+tick starts and rebuild on fewer afterwards. Hosts bound queues,
 prioritize/cancel requests, invalidate affected routes, handle stalls and
 disappearing surfaces, and reconcile body collision with navigation movement.
 Ordinary moving characters use steering/avoidance/body movement, not per-frame
