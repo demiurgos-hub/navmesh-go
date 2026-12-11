@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.1.0] - 2026-12-11
 
 - A source derived by `PreparedSource.Update` / `geom.PreparedScene.Update`
   derives its placement index from its predecessor's instead of building a
