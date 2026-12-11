@@ -191,5 +191,10 @@
   rejected invalid tile-grid settings before allocation, and aligned checkpoint
   encoding limits with decoding. Streaming restoration preserves saved revisions.
 
-This is an unreleased integration foundation. Production qualification and
-published module versions are separate gates; see `docs/QUALIFICATION.md`.
+### Known limitations
+
+- Native linux/arm64 is not supported. Go fuses floating-point multiply-adds
+  on arm64, so geometry rounds differently than on amd64, and the test suite
+  fails there: off-mesh link endpoints can stay unattached and some region and
+  path results differ. Build for amd64. Qualification scope is described in
+  `docs/QUALIFICATION.md`.
