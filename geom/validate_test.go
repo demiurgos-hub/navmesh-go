@@ -129,17 +129,21 @@ func TestSceneValidateDoesNotAllocateExpandedTriangleStorage(t *testing.T) {
 	if err := s.Validate(Vec3{}, true); err != nil {
 		t.Fatal(err)
 	}
-	runtime.GC()
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	err := s.Validate(Vec3{}, true)
-	runtime.ReadMemStats(&after)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The resolved triangle array alone exceeds 14 MiB. Validation needs only
-	// identity bookkeeping for this one asset and placement, not that array.
-	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 1<<20 {
-		t.Fatalf("validation allocated %d bytes for one shared placement", allocated)
-	}
+	// Instrumented diagnostic runs skip "Allocations" subtests: checkptr
+	// changes escape behavior, so this bound holds only for ordinary builds.
+	t.Run("ExpandedStorageAllocations", func(t *testing.T) {
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		err := s.Validate(Vec3{}, true)
+		runtime.ReadMemStats(&after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The resolved triangle array alone exceeds 14 MiB. Validation needs only
+		// identity bookkeeping for this one asset and placement, not that array.
+		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 1<<20 {
+			t.Fatalf("validation allocated %d bytes for one shared placement", allocated)
+		}
+	})
 }
