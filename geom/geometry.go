@@ -69,9 +69,10 @@ type Triangle struct {
 
 // Asset is immutable indexed geometry with a stable source identity.
 type Asset struct {
-	ID        string
-	Vertices  []Vec3
-	Triangles []Triangle
+	ID          string
+	Vertices    []Vec3
+	Triangles   []Triangle
+	Heightfield *Heightfield `json:",omitempty"`
 }
 
 // Instance places an asset. Transform must be explicit, including identity.
@@ -176,8 +177,7 @@ func (s Scene) Clone() Scene {
 	out := s
 	out.Assets = append([]Asset(nil), s.Assets...)
 	for i := range out.Assets {
-		out.Assets[i].Vertices = append([]Vec3(nil), s.Assets[i].Vertices...)
-		out.Assets[i].Triangles = append([]Triangle(nil), s.Assets[i].Triangles...)
+		out.Assets[i] = cloneAsset(s.Assets[i])
 	}
 	out.Instances = append([]Instance(nil), s.Instances...)
 	out.Volumes = append([]Volume(nil), s.Volumes...)
@@ -222,7 +222,7 @@ func (s Scene) resolve(origin Vec3, strict bool, options resolveOptions) (Resolv
 	}
 	s.Instances = append([]Instance(nil), s.Instances...)
 	sort.Slice(s.Instances, func(i, j int) bool { return s.Instances[i].ID < s.Instances[j].ID })
-	assets := map[string]Asset{}
+	assets := map[string]*preparedAsset{}
 	ids := map[string]bool{}
 	for i := range s.Assets {
 		a := s.Assets[i]
@@ -233,7 +233,10 @@ func (s Scene) resolve(origin Vec3, strict bool, options resolveOptions) (Resolv
 		if err := validateAsset(&a); err != nil {
 			return out, err
 		}
-		assets[a.ID] = a
+		assets[a.ID] = &preparedAsset{Asset: a}
+		if a.Heightfield != nil {
+			assets[a.ID].grid = prepareGrid(a.Heightfield)
+		}
 	}
 	ids = map[string]bool{}
 	triangleCapacity := 0
@@ -250,10 +253,10 @@ func (s Scene) resolve(origin Vec3, strict bool, options resolveOptions) (Resolv
 			return out, err
 		}
 		if !obj.Disabled {
-			if len(a.Triangles) > int(^uint(0)>>1)-triangleCapacity {
+			if a.count() > int(^uint(0)>>1)-triangleCapacity {
 				return out, fmt.Errorf("geom: resolved triangle count overflow")
 			}
-			triangleCapacity += len(a.Triangles)
+			triangleCapacity += a.count()
 		}
 	}
 	if options.retainTriangles && triangleCapacity > 0 {
@@ -265,10 +268,10 @@ func (s Scene) resolve(origin Vec3, strict bool, options resolveOptions) (Resolv
 			continue
 		}
 		a := assets[obj.AssetID]
-		for n := range a.Triangles {
+		for n := 0; n < a.count(); n++ {
 			var valid bool
 			var err error
-			triangle, valid, err = resolveTriangle(a, obj, origin, n)
+			triangle, valid, err = a.resolve(obj, origin, n)
 			if err != nil {
 				return out, err
 			}
@@ -346,6 +349,15 @@ func (s Scene) resolve(origin Vec3, strict bool, options resolveOptions) (Resolv
 
 // validateAsset checks one asset's geometry; the caller checks its ID.
 func validateAsset(a *Asset) error {
+	if a.Heightfield != nil {
+		if len(a.Vertices) != 0 || len(a.Triangles) != 0 {
+			return fmt.Errorf("geom: asset %q mixes mesh and heightfield", a.ID)
+		}
+		if err := a.Heightfield.validate(); err != nil {
+			return fmt.Errorf("geom: asset %q: %w", a.ID, err)
+		}
+		return nil
+	}
 	for _, v := range a.Vertices {
 		if !v.Finite() {
 			return fmt.Errorf("geom: asset %q has nonfinite vertex", a.ID)
@@ -457,9 +469,14 @@ func resolveLink(l Link, origin Vec3, retain bool) (Link, error) {
 
 func resolveTriangle(asset Asset, obj Instance, origin Vec3, ordinal int) (ResolvedTriangle, bool, error) {
 	tr := asset.Triangles[ordinal]
-	r := ResolvedTriangle{Area: tr.Area, ObjectID: obj.ID, SourceTriangle: ordinal}
-	for j, idx := range tr.Indices {
-		v := obj.Transform.Point(asset.Vertices[idx])
+	points := [3]Vec3{asset.Vertices[tr.Indices[0]], asset.Vertices[tr.Indices[1]], asset.Vertices[tr.Indices[2]]}
+	return resolvePoints(points, tr.Area, obj, origin, ordinal)
+}
+
+func resolvePoints(points [3]Vec3, area uint8, obj Instance, origin Vec3, ordinal int) (ResolvedTriangle, bool, error) {
+	r := ResolvedTriangle{Area: area, ObjectID: obj.ID, SourceTriangle: ordinal}
+	for j, point := range points {
+		v := obj.Transform.Point(point)
 		v.X -= origin.X
 		v.Y -= origin.Y
 		v.Z -= origin.Z

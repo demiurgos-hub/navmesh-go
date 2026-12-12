@@ -271,3 +271,55 @@ func TestConcurrentDesiredChangesAndCheapPending(t *testing.T) {
 		t.Fatal("committed update still pending")
 	}
 }
+
+func TestCompactGroundAdoptRebuildAndRestore(t *testing.T) {
+	ctx := context.Background()
+	s, c := testworld.Scene()
+	s.Assets[0] = geom.Asset{ID: "ground", Heightfield: &geom.Heightfield{Resolution: 2, Size: [3]float32{16, 1, 16}, Samples: make([]float32, 4), Surface: []byte{1}, Area: 1, Diagonal: geom.DiagonalAD}}
+	s.Instances[0].Transform = geom.Translation(geom.Vec3{X: -8, Z: -8})
+	w, err := dynamic.New(ctx, s, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := w.Snapshot().Bundle()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err = dynamic.Adopt(ctx, s, c, bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := w.Acquire()
+	defer old.Release()
+	obstacle := geom.Volume{ID: "block", Shape: "box", Bounds: geom.Bounds{Min: geom.Vec3{X: -2, Y: -1, Z: -2}, Max: geom.Vec3{X: 2, Y: 1, Z: 2}}, Exclude: true}
+	if _, err = w.Apply(dynamic.Changes{Volumes: []geom.Volume{obstacle}}); err != nil {
+		t.Fatal(err)
+	}
+	commit(t, w)
+	if projection(t, w.Snapshot(), .1).Code == navmesh.Complete || projection(t, old.Snapshot, .1).Code != navmesh.Complete {
+		t.Fatal("obstacle or lease")
+	}
+	if _, err = w.Apply(dynamic.Changes{RemoveVolumes: []string{"block"}}); err != nil {
+		t.Fatal(err)
+	}
+	commit(t, w)
+	if projection(t, w.Snapshot(), .1).Code != navmesh.Complete {
+		t.Fatal("ground missing")
+	}
+	s.Assets[0].Heightfield.Surface[0] = 0
+	if _, err = w.Apply(dynamic.Changes{Assets: s.Assets[:1]}); err != nil {
+		t.Fatal(err)
+	}
+	commit(t, w)
+	data, err := w.Checkpoint("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, err := dynamic.Restore(ctx, data, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if projection(t, restored.Snapshot(), .1).Code == navmesh.Complete {
+		t.Fatal("hole lost")
+	}
+}

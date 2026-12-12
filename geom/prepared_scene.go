@@ -44,6 +44,7 @@ type PreparedScene struct {
 
 // preparedAsset is one immutable asset shared by every version that holds it.
 type preparedAsset struct {
+	grid *gridIndex
 	Asset
 	digest [32]byte
 	record [32]byte
@@ -55,6 +56,11 @@ type preparedAsset struct {
 
 func newPreparedAsset(a Asset, digest [32]byte) *preparedAsset {
 	p := &preparedAsset{Asset: a, digest: digest, record: assetRecord(a.ID, digest)}
+	if h := a.Heightfield; h != nil {
+		p.grid = prepareGrid(h)
+		p.bounds = Bounds{Vec3{}, Vec3{float64(h.Size[0]), float64(h.Size[1]), float64(h.Size[2])}}
+		return p
+	}
 	for i, tr := range a.Triangles {
 		box := triangleBounds(&a, tr)
 		if i == 0 {
@@ -94,6 +100,10 @@ func upper(a, b float64) float64 {
 // search returns the asset's local triangle tree, built on first use.
 func (a *preparedAsset) search() *Index {
 	a.treeOnce.Do(func() {
+		if a.grid != nil {
+			a.tree = a.blockTree()
+			return
+		}
 		bounds := make([]Bounds, len(a.Triangles))
 		for i, tr := range a.Triangles {
 			bounds[i] = triangleBounds(&a.Asset, tr)
@@ -148,8 +158,8 @@ func resolveInstance(a *preparedAsset, obj Instance, origin Vec3, strict bool) i
 	var r instanceResolution
 	object := sha256.New()
 	records := make([]byte, 0, 64*resolvedTriangleRecord)
-	for n := range a.Triangles {
-		tr, valid, err := resolveTriangle(a.Asset, obj, origin, n)
+	for n := 0; n < a.count(); n++ {
+		tr, valid, err := a.resolve(obj, origin, n)
 		if err != nil {
 			return instanceResolution{err: err}
 		}
@@ -260,10 +270,10 @@ func (s Scene) prepare(origin Vec3, strict bool, adopted *digestSum, workers int
 			return nil, err
 		}
 		if !obj.Disabled {
-			if len(asset.Triangles) > math.MaxInt-p.capacity {
+			if asset.count() > math.MaxInt-p.capacity {
 				return nil, fmt.Errorf("geom: resolved triangle count overflow")
 			}
-			p.capacity += len(asset.Triangles)
+			p.capacity += asset.count()
 		}
 		instance.asset, instance.record = asset, instanceRecord(obj)
 		p.source.add(instance.record)
@@ -347,6 +357,12 @@ func resolveConcurrently(instances []*preparedInstance, origin Vec3, strict bool
 }
 
 func cloneAsset(a Asset) Asset {
+	if a.Heightfield != nil {
+		h := *a.Heightfield
+		h.Samples = append([]float32(nil), h.Samples...)
+		h.Surface = append([]byte(nil), h.Surface...)
+		a.Heightfield = &h
+	}
 	a.Vertices = append([]Vec3(nil), a.Vertices...)
 	a.Triangles = append([]Triangle(nil), a.Triangles...)
 	return a
@@ -720,17 +736,17 @@ func (next *PreparedScene) updateInstances(p *PreparedScene, ch Changes, replace
 			if r.err != nil {
 				return nil, nil, r.err
 			}
-			next.capacity -= len(c.old.asset.Triangles)
+			next.capacity -= c.old.asset.count()
 			if r.count != 0 {
 				object.Before = &ResolvedObject{object.ID, r.count, r.bounds, r.signature}
 				next.resolved.sub(objectRecord(object.ID, r.count, r.signature))
 			}
 		}
 		if c.new != nil && !c.new.object.Disabled {
-			if len(c.new.asset.Triangles) > math.MaxInt-next.capacity {
+			if c.new.asset.count() > math.MaxInt-next.capacity {
 				return nil, nil, fmt.Errorf("geom: resolved triangle count overflow")
 			}
-			next.capacity += len(c.new.asset.Triangles)
+			next.capacity += c.new.asset.count()
 			r := c.new.resolve(p.origin, p.strict)
 			if r.err != nil {
 				return nil, nil, r.err
@@ -1017,7 +1033,7 @@ func (p *PreparedScene) all() {
 			}
 			p.first[i+1] += r.count
 			if r.count == 0 {
-				for n := range instance.asset.Triangles {
+				for n := 0; n < instance.asset.count(); n++ {
 					p.diagnostics = append(p.diagnostics, Diagnostic{instance.object.ID, "resolve", "degenerate triangle omitted", n})
 				}
 			}
@@ -1086,11 +1102,11 @@ func (p *PreparedScene) TriangleAt(index int) (ResolvedTriangle, bool) {
 	ordinal := index - p.first[i]
 	if omitted := instance.result.omitted; len(omitted) != 0 {
 		rank := ordinal
-		ordinal = sort.Search(len(instance.asset.Triangles), func(n int) bool {
+		ordinal = sort.Search(instance.asset.count(), func(n int) bool {
 			return n-sort.SearchInts(omitted, n+1) >= rank
 		})
 	}
-	tr, _, _ := resolveTriangle(instance.asset.Asset, instance.object, p.origin, ordinal)
+	tr, _, _ := instance.asset.resolve(instance.object, p.origin, ordinal)
 	return tr, true
 }
 

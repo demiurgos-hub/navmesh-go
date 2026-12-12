@@ -39,7 +39,7 @@ type placement struct {
 // bounds that enclose all of them: the resolved bounds if it is resolved, the
 // transformed asset bounds otherwise.
 func (i *preparedInstance) indexed(origin Vec3) (Bounds, bool) {
-	if i.object.Disabled || len(i.asset.Triangles) == 0 {
+	if i.object.Disabled || i.asset.count() == 0 {
 		return Bounds{}, false
 	}
 	if r := &i.result; i.ready.Load() && r.err == nil {
@@ -176,6 +176,9 @@ func (x *PreparedIndex) visit(instance *preparedInstance, box Bounds, visit func
 	candidates := instance.asset.search().query(func(local Bounds) bool {
 		return transformedBounds(local, instance.object.Transform, x.origin).Intersects(box)
 	})
+	if instance.asset.grid != nil {
+		return instance.asset.visitBlocks(candidates, instance.object, x.origin, box, visit)
+	}
 	for _, ordinal := range candidates {
 		tr, valid, _ := resolveTriangle(instance.asset.Asset, instance.object, x.origin, ordinal)
 		if valid && tr.Bounds.Intersects(box) {

@@ -424,3 +424,20 @@ func TestUpdatedSourceMatchesIndependentBuild(t *testing.T) {
 		}
 	}
 }
+
+func TestHeightfieldBakesLikeExpandedTerrain(t *testing.T) {
+	for _, diag := range []geom.Diagonal{geom.DiagonalAD, geom.DiagonalBC} {
+		s, cfg := preparedFixture(false)
+		h := &geom.Heightfield{Resolution: 3, Size: [3]float32{16, 1, 16}, Samples: []float32{0, 0, 0, 0, .4, 0, 0, 0, 0}, Surface: []byte{13}, Area: 1, Diagonal: diag}
+		s.Assets[0] = geom.Asset{ID: "ground", Heightfield: h}
+		s.Instances[0].Transform = geom.Translation(geom.Vec3{X: -8, Z: -8})
+		got, err := Build(context.Background(), s, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := separateSourceBuild(t, s, cfg, nil)
+		if !reflect.DeepEqual(got.Bundle, want.Bundle) {
+			t.Fatal("heightfield tiles differ", diag)
+		}
+	}
+}

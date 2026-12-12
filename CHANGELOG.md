@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Bake and rebuild terrain from compact normalized heightfields with holes and either cell diagonal. Use keyed literals for geom.Asset when upgrading, as it now has a Heightfield field.
+
 ## [0.1.0] - 2026-12-11
 
 - A source derived by `PreparedSource.Update` / `geom.PreparedScene.Update`

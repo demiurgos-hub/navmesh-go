@@ -108,6 +108,24 @@ func assetDigest(a *Asset) [32]byte {
 			buf = buf[:0]
 		}
 	}
+	if field := a.Heightfield; field != nil {
+		// A mesh cannot have this many vertices. Keep the two encodings disjoint.
+		buf = binary.LittleEndian.AppendUint64(buf, math.MaxUint64)
+		buf = binary.LittleEndian.AppendUint32(buf, field.Resolution)
+		buf = append(buf, field.Area, byte(field.Diagonal))
+		for _, v := range field.Size {
+			buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(v))
+		}
+		for _, v := range field.Samples {
+			flush(4)
+			buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(v))
+		}
+		h.Write(buf)
+		h.Write(field.Surface)
+		var digest [32]byte
+		h.Sum(digest[:0])
+		return digest
+	}
 	buf = binary.LittleEndian.AppendUint64(buf, uint64(len(a.Vertices)))
 	for _, v := range a.Vertices {
 		flush(24)
