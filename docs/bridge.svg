@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 960 232" width="960" height="232" role="img" aria-labelledby="title desc">
+  <title id="title">Navigation on two levels</title>
+  <desc id="desc">Before the update the agent can cross the elevated bridge. Once the bridge is removed the surface below remains walkable.</desc>
+  <defs>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1" fill="#abc7e5" opacity=".14"/>
+    </pattern>
+    <g id="ground" stroke="#5b849a" stroke-width="1.5">
+      <path fill="#18354b" d="M-159 0 0 55 159 0v9L0 64-159 9Z"/>
+      <path fill="#204b5c" d="M-159 0 0-55 159 0 0 55Z"/>
+      <path fill="none" d="M-119-14 40 41M-80-27 79 28M-40-41 119 14M-119 14 40-41M-80 27 79-28M-40 41 119-14M0 55v9"/>
+    </g>
+    <g id="route" stroke="#e0fff3" stroke-width="3">
+      <path d="M-88 30 88-30" fill="none" stroke="#80ffcb" stroke-width="5"/>
+      <circle cx="-88" cy="30" r="7" fill="#102c37"/>
+      <circle cx="88" cy="-30" r="7" fill="#43d8aa"/>
+    </g>
+  </defs>
+  <rect width="960" height="232" rx="14" fill="#101c2b"/>
+  <rect width="960" height="232" rx="14" fill="url(#grid)"/>
+  <g font-family="Segoe UI, Helvetica, Arial, sans-serif" fill="#f3f8ff" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M480 26v180" stroke="#35506b"/>
+    <g transform="translate(239 120)">
+      <use xlink:href="#ground"/>
+      <path d="M-106 37V-24M106-37V-98" stroke="#adccdd" stroke-dasharray="4 5"/>
+      <g transform="translate(0 -57)">
+        <path d="M-129 30-81 47 129-26v8L-81 55-129 38Z" fill="#16816f" stroke="#67d5b9"/>
+        <path d="M-129 30 81-43 129-26-81 47Z" fill="#1c7065" stroke="#68eac6" stroke-width="2"/>
+        <path d="M-77 12-29 29M-24-6 24 11M29-25 77-8" stroke="#53bfa5"/>
+        <use xlink:href="#route"/>
+      </g>
+    </g>
+    <g transform="translate(720 120)">
+      <use xlink:href="#ground"/>
+      <path d="M-129-27 81-100 129-83-81-10Z" fill="none" stroke="#88a8bb" stroke-dasharray="6 6" stroke-width="2"/>
+      <path d="M0-40V-13m-8-8 8 8 8-8" stroke="#9fbacc" fill="none" stroke-width="2"/>
+      <circle r="12" stroke="#83ffce" stroke-width="2.5" fill="#164b49"/>
+      <path d="m-5 0 4 4 7-8" stroke="#a8ffdf" fill="none" stroke-width="3"/>
+    </g>
+    <g font-size="20" font-weight="600" text-anchor="middle">
+      <text x="239" y="213">Route across the bridge</text>
+      <text x="720" y="213">Bridge removed, ground still walkable</text>
+    </g>
+  </g>
+</svg>

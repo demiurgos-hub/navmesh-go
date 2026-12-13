@@ -1,11 +1,11 @@
-# Navigation qualification
+# Navigation validation results
 
-This is an unpublished working-tree candidate. The requested local 1,000-agent
-qualification is complete with measured limits; separate release gates remain.
-No tag, remote or publication is implied by a local module archive. The
-[initial integration record](qualification/initial-integration-record.md) preserves
-earlier observations; its profile-wide pauses and provisional targets describe
-that earlier implementation, not this candidate.
+These measurements used development builds of navmesh-go in
+[Golem Engine](https://github.com/demiurgos-hub/golem-engine), a multiplayer
+game server written in Go. They describe the specific builds and workloads
+below. See the [release notes](../CHANGELOG.md) for supported platforms.
+The [initial integration record](qualification/initial-integration-record.md)
+preserves earlier results from a version that paused entire agent profiles.
 
 ## Current behavior
 
@@ -26,13 +26,10 @@ checkptr instrumentation qualify correctness separately.
 Reusable generation lives in `qualification/worldgen` and `cmd/navmesh-worldgen`.
 The actual Server runner, staging and release tools live in Golem Engine's
 `examples/navigation-stress` and `qualification`. Canonical configurations and
-reduced regressions are ordinary Git files. All generated execution material lives
-in `C:/Demiurgos/navmesh-validation/world-test`, or the corresponding `/mnt/c/...`
-path under Ubuntu/WSL: `worlds`, `workspaces`, `bin`, `scratch`, `cache` and `runs`.
+reduced regressions are ordinary Git files. Generated worlds, builds, caches and
+run records live in a separate validation workspace.
 
-The requested workload scope is 1,000 active agents at 20 Hz only. On 2026-11-11,
-the user excluded future 100-agent and 5,000-agent tiers from this pass. They are
-excluded work, not failed or pending qualification; historical evidence is preserved.
+These runs used 1,000 agents and a target tick rate of 20 Hz.
 Seeded 256-metre terrain, multilevel and construction families use positive and
 negative coordinates and two clearance profiles. Defaults are 10% destination
 replacement per second, two geometry edits per second and periodic 20-edit bursts.
@@ -46,9 +43,8 @@ completed on Windows/amd64 and native Ubuntu/WSL Linux/amd64. Golem Engine's
 static cases kept all 1,000 actors moving on each measured tick; mixed soaks had
 many quarantined or stationary actors and do not establish that same capacity.
 
-Navigation p99 ≤5 ms remains the recorded performance target. The user waived
-meeting it as a completion blocker; measured values and target failures remain in
-the evidence. Both static Capacity runs and the three Windows mixed cases
+The target for navigation time at the 99th percentile was 5 ms.
+Both static Capacity runs and the three Windows mixed cases
 missed this target; the three Linux mixed cases and both soaks met it within
 their measured activity mixes. Whole-tick overruns and tick-count deficits remain
 reported separately; passing navigation timing does not prove perfect 20 Hz
@@ -94,14 +90,13 @@ This does not change the tick, path, cadence or ownership gates.
 6. Index evidence and update Golem Engine's final qualification report. Failed
    rehearsals remain evidence; passing unit tests do not replace workload gates.
 
-## Separate release gates
+## Scope of the results
 
-Publication remains a later action: navmesh-go `v0.1.0` and shared nav
-`golem/nav/v0.4.0`, adapter `golem/nav/navmesh/v0.1.0`, engine `v0.4.0`, then clean
-consumers with genuine published checksums. See Golem Engine's
-`qualification/RELEASE.md`. Private archives do not prove published resolution.
+The tests used local source archives. Verify the published module separately
+with the [versioned demo](../README.md#try-the-bridge-demo).
 
-Native ARM64, Unity 2021.3 and hosted execution remain pending. Linux server
+Version 0.1.0 does not support native Linux/arm64. These runs did not qualify
+Unity 2021.3 or hosted execution. Linux server
 navigation checks are separate from the root repository's existing Ebiten graphics
 dependency, which requires cgo there. Earlier unrelated networking test failures
 remain visible as historical records; the final documented server-package
