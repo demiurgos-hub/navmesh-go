@@ -1,5 +1,7 @@
 # navmesh-go
 
+We created navmesh-go for [Golem Engine](https://golemengine.dev/) so multiplayer game servers can find paths through changing 3D worlds.
+
 Build a navigation mesh from 3D geometry, find paths across walkable surfaces,
 and rebuild just the affected tiles when your world changes. Both the builder
 and the runtime are pure Go, with no game engine, cgo, or third-party modules required.
