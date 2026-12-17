@@ -1,4 +1,4 @@
-//
+// Modified Go translation for navmesh-go.
 // Copyright (c) 2009-2010 Mikko Mononen memon@inside.org
 //
 // This software is provided 'as-is', without any express or implied
@@ -2211,9 +2211,9 @@ func (this *DtNavMeshQuery) FindStraightPath(startPos, endPos []float32,
 	}
 }
 
-// / Moves from the start to the end position constrained to the navigation mesh.
+// MoveAlongSurface moves from the start to the end position constrained to the navigation mesh.
 // /  @param[in]		startRef		The reference id of the start polygon.
-// /  @param[in]		startPos		A position of the mover within the start polygon. [(x, y, x)]
+// /  @param[in]		startPos		A position of the mover within the start polygon. [(x, y, z)]
 // /  @param[in]		endPos			The desired end position of the mover. [(x, y, z)]
 // /  @param[in]		filter			The polygon filter to apply to the query.
 // /  @param[out]	resultPos		The result position of the mover. [(x, y, z)]
@@ -2227,7 +2227,8 @@ func (this *DtNavMeshQuery) FindStraightPath(startPos, endPos []float32,
 // / polygons. If used for too great a distance, the result set will form an
 // / incomplete path.
 // /
-// / @p resultPos will equal the @p endPos if the end is reached.
+// / @p resultPos will equal the @p endPos if the end is reached, including
+// / an exact point on a reachable tile portal missed by polygon containment.
 // / Otherwise the closest reachable position will be returned.
 // /
 // / @p resultPos is not projected onto the surface of the navigation
@@ -2295,8 +2296,10 @@ func (this *DtNavMeshQuery) MoveAlongSurface(startRef DtPolyRef, startPos, endPo
 	searchRadSqr = DtSqrFloat32(DtVdist(startPos, endPos)/2.0 + 0.001)
 
 	var verts [DT_VERTS_PER_POLYGON * 3]float32
+	const MAX_NEIS = 8
+	var neis [MAX_NEIS]DtPolyRef
 
-	var wallNode *DtNode
+	hitWall := false
 	for nstack != 0 {
 		// Pop front.
 		curNode := stack[0]
@@ -2320,16 +2323,16 @@ func (this *DtNavMeshQuery) MoveAlongSurface(startRef DtPolyRef, startPos, endPo
 		// If target is inside the poly, stop search.
 		if DtPointInPolygon(endPos, verts[:], nverts) {
 			bestNode = curNode
+			hitWall = false
 			DtVcopy(bestPos[:], endPos)
 			break
 		}
 
 		// Find wall edges and find nearest point inside the walls.
-		for i, j := 0, (int)(curPoly.VertCount-1); i < (int)(curPoly.VertCount); j, i = i, i+1 {
+		for i, j := 0, nverts-1; i < nverts; j, i = i, i+1 {
 			// Find links to neighbours.
-			const MAX_NEIS int = 8
 			nneis := 0
-			var neis [MAX_NEIS]DtPolyRef
+			vj, vi := verts[j*3:j*3+3], verts[i*3:i*3+3]
 
 			if (curPoly.Neis[j] & DT_EXT_LINK) != 0 {
 				// Tile border.
@@ -2351,6 +2354,22 @@ func (this *DtNavMeshQuery) MoveAlongSurface(startRef DtPolyRef, startPos, endPo
 						}
 					}
 				}
+
+				// Independently rounded edges can leave an exact edge point
+				// outside both half-open polygons. Keep it as a fallback and
+				// continue searching so normal containment still wins.
+				side := uint8(curPoly.Neis[j])
+				if nneis > 0 && bestDist > 0 && onTileEdge(endPos, vj, vi, side) {
+					bestNode, bestDist = curNode, 0
+					DtVcopy(bestPos[:], endPos)
+					hitWall = !this.m_nav.portalCoversPoint(side, endPos, neis[:nneis])
+					if hitWall {
+						// Only the closed part uses the wall's interpolated Y.
+						var t float32
+						DtDistancePtSegSqr2D(endPos, vj, vi, &t)
+						bestPos[1] = vj[1] + t*(vi[1]-vj[1])
+					}
+				}
 			} else if curPoly.Neis[j] != 0 {
 				idx := (uint32)(curPoly.Neis[j] - 1)
 				ref := this.m_nav.GetPolyRefBase(curTile) | DtPolyRef(idx)
@@ -2363,16 +2382,15 @@ func (this *DtNavMeshQuery) MoveAlongSurface(startRef DtPolyRef, startPos, endPo
 
 			if nneis == 0 {
 				// Wall edge, calc distance.
-				vj := verts[j*3:]
-				vi := verts[i*3:]
 				var tseg float32
 				distSqr := DtDistancePtSegSqr2D(endPos, vj, vi, &tseg)
-				if distSqr < bestDist {
+				// A wall and a portal can share the target vertex.
+				if distSqr < bestDist || (distSqr == 0 && !hitWall) {
 					// Update nearest distance.
 					DtVlerp(bestPos[:], vj, vi, tseg)
 					bestDist = distSqr
 					bestNode = curNode
-					wallNode = curNode
+					hitWall = true
 				}
 			} else {
 				for k := 0; k < nneis; k++ {
@@ -2388,8 +2406,6 @@ func (this *DtNavMeshQuery) MoveAlongSurface(startRef DtPolyRef, startPos, endPo
 					}
 					// Skip the link if it is too far from search constraint.
 					// TODO: Maybe should use getPortalPoints(), but this one is way faster.
-					vj := verts[j*3:]
-					vi := verts[i*3:]
 					var tseg float32
 					distSqr := DtDistancePtSegSqr2D(searchPos[:], vj, vi, &tseg)
 					if distSqr > searchRadSqr {
@@ -2434,13 +2450,47 @@ func (this *DtNavMeshQuery) MoveAlongSurface(startRef DtPolyRef, startPos, endPo
 		}
 	}
 
-	*bHit = (wallNode != nil && wallNode == bestNode)
+	*bHit = hitWall
 
 	DtVcopy(resultPos, bestPos[:])
 
 	*visitedCount = n
 
 	return status
+}
+
+// Tile portals are axis aligned. Test the closed segment without expanding it.
+func onTileEdge(p, a, b []float32, side uint8) bool {
+	axis := side & 2 // sides 0/4 face X and 2/6 face Z
+	along := 2 - axis
+	return p[axis] == a[axis] && p[axis] == b[axis] && between(p[along], a[along], b[along])
+}
+
+func between(v, a, b float32) bool {
+	return a <= v && v <= b || b <= v && v <= a
+}
+
+// A passable link can cover only part of the edge. Use the opposing edge
+// itself because the link's byte bounds can move either end of the opening.
+func (m *DtNavMesh) portalCoversPoint(side uint8, p []float32, neighbours []DtPolyRef) bool {
+	opposite := DT_EXT_LINK | uint16(DtOppositeTile(int(side)))
+	along := 2 - int(side&2)
+	for _, ref := range neighbours {
+		var tile *DtMeshTile
+		var poly *DtPoly
+		m.GetTileAndPolyByRefUnsafe(ref, &tile, &poly)
+		for i, j := 0, int(poly.VertCount)-1; i < int(poly.VertCount); j, i = i, i+1 {
+			if poly.Neis[j] != opposite {
+				continue
+			}
+			a := tile.Verts[int(poly.Verts[j])*3+along]
+			b := tile.Verts[int(poly.Verts[i])*3+along]
+			if between(p[along], a, b) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (this *DtNavMeshQuery) getPortalPoints(from, to DtPolyRef, left, right []float32,

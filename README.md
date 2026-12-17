@@ -16,7 +16,7 @@ With Go 1.20 or newer on amd64, run this from any directory. The
 [example](examples/headless/main.go) builds its own scene.
 
 ```sh
-go run github.com/demiurgos-hub/navmesh-go/examples/headless@v0.1.0
+go run github.com/demiurgos-hub/navmesh-go/examples/headless@v0.1.1
 ```
 
 The demo finds a route across a bridge and moves an agent to the middle.
@@ -39,7 +39,7 @@ Look for these fields in the JSON output.
 Run this in your Go module.
 
 ```sh
-go get github.com/demiurgos-hub/navmesh-go@v0.1.0
+go get github.com/demiurgos-hub/navmesh-go@v0.1.1
 ```
 
 The root package is named `navmesh`. Start with the
@@ -53,7 +53,7 @@ The root package is named `navmesh`. Start with the
 | Find a nearby surface, plan a route, or move along it | [`navmesh`](https://pkg.go.dev/github.com/demiurgos-hub/navmesh-go#Query) |
 | Rebuild changed tiles while queries continue | [`dynamic`](dynamic) and the [snapshot guide](docs/OWNERSHIP.md) |
 
-## Limits in v0.1.0
+## Limits in v0.1.1
 
 - **Target amd64.** Native Linux/arm64 is unsupported because floating-point
   differences can affect links and paths.

@@ -1,8 +1,16 @@
 # Changelog
 
-## Unreleased
+## [0.1.1] - 2026-12-17
 
-- Bake and rebuild terrain from compact normalized heightfields with holes and either cell diagonal. Use keyed literals for geom.Asset when upgrading, as it now has a Heightfield field.
+### Added
+
+- Bake and rebuild terrain from compact normalized heightfields with holes and either cell diagonal. Use keyed literals for `geom.Asset` when upgrading. It now has a `Heightfield` field.
+
+### Fixed
+
+- Surface movement to an exact point on a linked tile edge could jump back
+  to a distant wall when adjacent tiles rounded the edge differently. The fix
+  works with existing meshes without rebaking.
 
 ## [0.1.0] - 2026-12-11
 
