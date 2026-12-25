@@ -87,7 +87,11 @@ type Limits struct{ Nodes, PathPolygons, Corners, Candidates int }
 func DefaultLimits() Limits { return Limits{4096, 2048, 512, 4096} }
 
 // ProjectionOptions specifies bounded snapping. Hint preserves floor identity
-// if it is valid and inside all bounds. Tied distinct surfaces are ambiguous.
+// if it is valid and inside all bounds. Without one, equally near surfaces are
+// ambiguous only if their heights differ by more than the MaxClimb the mesh was
+// baked with. Closer ones are pieces of one floor, as at a tile border, and the
+// highest is selected; equal heights go to the lowest tile X, Z, layer and then
+// polygon index. The choice does not depend on the order polygons are visited.
 type ProjectionOptions struct {
 	Horizontal, Up, Down float64
 	Hint                 Surface
@@ -466,6 +470,7 @@ type Query struct {
 	filter       detour.DtQueryFilter
 	defaultCosts bool
 	refs         []detour.DtPolyRef
+	nearest      []projectionCandidate
 	visited      []detour.DtPolyRef
 	merged       []detour.DtPolyRef
 	points       []float32
@@ -473,6 +478,13 @@ type Query struct {
 	cornRefs     []detour.DtPolyRef
 	seenTiles    map[artifact.TileKey]struct{}
 	tiles        []TileRevision
+}
+
+// projectionCandidate is a surface point no farther than the nearest seen so far.
+type projectionCandidate struct {
+	ref      detour.DtPolyRef
+	position Vec3
+	distance float64
 }
 
 // Scratch never escapes a query call; paths and visited surfaces own their data.
@@ -660,8 +672,7 @@ func (q *Query) Project(ctx context.Context, p Vec3, o ProjectionOptions, f Filt
 		ulp := math.Abs(float64(math.Nextafter32(v, float32(math.Inf(1)))) - float64(v))
 		tieTolerance = math.Max(tieTolerance, 8*ulp)
 	}
-	var chosen Surface
-	ambiguous := false
+	nearest := q.nearest[:0]
 	for _, ref := range refs[:n] {
 		if err := ctx.Err(); err != nil {
 			return ProjectionResult{Status: Status{Code: Cancelled, Reason: Cancelled, Err: err}}
@@ -673,14 +684,28 @@ func (q *Query) Project(ctx context.Context, p Vec3, o ProjectionOptions, f Filt
 		w := q.world(v)
 		dist := math.Sqrt(distance2(w, p))
 		if dist < best-tieTolerance {
-			chosen = Surface{q.snapshot, ref, w}
-			best = dist
-			ambiguous = false
-		} else if math.Abs(dist-best) <= tieTolerance && math.Abs(w.Y-chosen.position.Y) > tieTolerance {
-			ambiguous = true
+			nearest = nearest[:0]
+		}
+		best = math.Min(best, dist)
+		if dist <= best+tieTolerance {
+			nearest = append(nearest, projectionCandidate{ref, w, dist})
 		}
 	}
-	if ambiguous {
+	q.nearest = nearest
+	// Resolve ties only against the final best distance. Doing so while scanning
+	// would make the result depend on candidate order.
+	var chosen Surface
+	lowest := math.Inf(1)
+	for _, c := range nearest {
+		if c.distance > best+tieTolerance {
+			continue
+		}
+		lowest = math.Min(lowest, c.position.Y)
+		if !chosen.Valid() || c.position.Y > chosen.position.Y || c.position.Y == chosen.position.Y && q.polygonBefore(c.ref, chosen.ref) {
+			chosen = Surface{q.snapshot, c.ref, c.position}
+		}
+	}
+	if chosen.Valid() && chosen.position.Y-lowest > q.snapshot.bundle.Profile.MaxClimb+tieTolerance {
 		return ProjectionResult{Status: failure(Ambiguous, "navmesh: equally near stacked surfaces; supply a floor hint")}
 	}
 	if !chosen.Valid() {
@@ -692,6 +717,26 @@ func (q *Query) Project(ctx context.Context, p Vec3, o ProjectionOptions, f Filt
 	}
 	return ProjectionResult{Surface: chosen}
 }
+
+// polygonBefore orders valid polygons by tile key and index. Reference values
+// also encode tile slots, which depend on how the snapshot was assembled.
+func (q *Query) polygonBefore(a, b detour.DtPolyRef) bool {
+	var ta, tb *detour.DtMeshTile
+	var pa, pb *detour.DtPoly
+	q.snapshot.mesh.GetTileAndPolyByRef(a, &ta, &pa)
+	q.snapshot.mesh.GetTileAndPolyByRef(b, &tb, &pb)
+	if ta.Header.X != tb.Header.X {
+		return ta.Header.X < tb.Header.X
+	}
+	if ta.Header.Y != tb.Header.Y {
+		return ta.Header.Y < tb.Header.Y
+	}
+	if ta.Header.Layer != tb.Header.Layer {
+		return ta.Header.Layer < tb.Header.Layer
+	}
+	return q.snapshot.mesh.DecodePolyIdPoly(a) < q.snapshot.mesh.DecodePolyIdPoly(b)
+}
+
 func finiteNonnegative(v float64) bool { return v >= 0 && !math.IsInf(v, 0) && !math.IsNaN(v) }
 
 // FindPath runs a sliced search with cancellation between at most 512 expansions.

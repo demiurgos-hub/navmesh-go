@@ -188,7 +188,8 @@ snapshot remains queryable for completion/cancellation; it is not permission to
 traverse removed world geometry.
 
 Use bounded horizontal and separate up/down projection limits. A valid floor
-hint preserves continuity; equally near stacked surfaces return ambiguity. A
+hint preserves continuity; equally near surfaces farther apart in height than the
+profile's `MaxClimb` return ambiguity, and closer ones count as one floor. A
 partial path keeps its start-side prefix and has a separate limiting reason.
 The endpoint is clamped to reachable space. Movement returns actual detail
 height and a surface normal; it is not a swept collision motor. Raycasts test

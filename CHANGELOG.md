@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- `Query.Project` could answer `Ambiguous` where two pieces of one floor meet at
+  slightly different heights, most often at a tile border. Equally near surfaces
+  are now ambiguous only if their heights differ by more than the profile's
+  `MaxClimb`. Otherwise the highest is selected, whatever the order of the
+  polygons. The fix works with existing meshes without rebaking.
+
 ## [0.1.1] - 2026-12-17
 
 ### Added
