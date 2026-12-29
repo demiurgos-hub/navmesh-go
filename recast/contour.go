@@ -773,6 +773,14 @@ func distancePtSegInt(x, z, px, pz, qx, qz int) float32 {
 }
 
 func simplifyContour(points []int, maxError float32, maxEdgeLen int, buildFlags int) []int {
+	simplified := limitContour(points, seedContour(points), maxError, maxEdgeLen, buildFlags)
+	flagContour(points, simplified)
+	return simplified
+}
+
+// seedContour selects the raw samples every simplification keeps. The fourth
+// value of a selected vertex is the index of its sample in points.
+func seedContour(points []int) []int {
 	simplified := make([]int, 0, 64)
 	hasConnections := false
 	for i := 0; i < len(points); i += 4 {
@@ -822,7 +830,12 @@ func simplifyContour(points []int, maxError float32, maxEdgeLen int, buildFlags 
 		simplified = append(simplified, llx, lly, llz, lli)
 		simplified = append(simplified, urx, ury, urz, uri)
 	}
+	return simplified
+}
 
+// limitContour adds raw samples to a selection until it keeps the error and
+// edge limits and no wall edge crosses another edge of the same contour.
+func limitContour(points, simplified []int, maxError float32, maxEdgeLen int, buildFlags int) []int {
 	pn := len(points) / 4
 	for {
 		for i := 0; i < len(simplified)/4; {
@@ -932,14 +945,18 @@ func simplifyContour(points []int, maxError float32, maxEdgeLen int, buildFlags 
 		// A retained raw vertex can increase deviation from either new chord.
 		// Reapply the original error/edge limits before accepting the topology.
 	}
+	return simplified
+}
 
+// flagContour replaces the sample index of each selected vertex by the region
+// and border flags of the edge that starts there.
+func flagContour(points, simplified []int) {
+	pn := len(points) / 4
 	for i := 0; i < len(simplified)/4; i++ {
 		ai := (simplified[i*4+3] + 1) % pn
 		bi := simplified[i*4+3]
 		simplified[i*4+3] = (points[ai*4+3] & (contourRegMask | areaBorder)) | (points[bi*4+3] & borderVertex)
 	}
-
-	return simplified
 }
 
 func calcAreaOfPolygon2D(verts []int, nverts int) int {
@@ -1148,6 +1165,12 @@ func mergeRegionHoles(ctx context.Context, region *ContourRegion) {
 
 // BuildContours builds and returns a contour set from a compact heightfield.
 func BuildContours(ctx context.Context, chf *CompactHeightfield, maxError float32, maxEdgeLen int, buildFlags int) *ContourSet {
+	return buildContours(ctx, chf, maxError, maxEdgeLen, buildFlags, false)
+}
+
+// buildContours is BuildContours. With separate it also keeps the contours of
+// one region apart from each other (separateContours).
+func buildContours(ctx context.Context, chf *CompactHeightfield, maxError float32, maxEdgeLen int, buildFlags int, separate bool) *ContourSet {
 	w := chf.Width
 	h := chf.Height
 	borderSize := chf.BorderSize
@@ -1237,7 +1260,7 @@ func BuildContours(ctx context.Context, chf *CompactHeightfield, maxError float3
 				StopTimer(ctx, TimerBuildContoursTrace)
 
 				StartTimer(ctx, TimerBuildContoursSimplify)
-				simplified = simplifyContour(verts, maxError, maxEdgeLen, buildFlags)
+				simplified = limitContour(verts, seedContour(verts), maxError, maxEdgeLen, buildFlags)
 				simplified = removeDegenerateSegments(simplified)
 				StopTimer(ctx, TimerBuildContoursSimplify)
 
@@ -1282,6 +1305,13 @@ func BuildContours(ctx context.Context, chf *CompactHeightfield, maxError float3
 				}
 			}
 		}
+	}
+
+	if separate {
+		separateContours(cset.Conts[:cset.Nconts], maxError, maxEdgeLen, buildFlags)
+	}
+	for i := range cset.Conts[:cset.Nconts] {
+		flagContour(cset.Conts[i].RVerts, cset.Conts[i].Verts)
 	}
 
 	if cset.Nconts > 0 {

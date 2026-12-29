@@ -280,7 +280,23 @@ func Build(ctx context.Context, cfg Config, vertices []float32, triangles []int,
 	if err = check("polygon mesh"); err != nil {
 		return nil, err
 	}
-	if e = BuildPolyMeshChecked(contours, cfg.MaxVertsPerPoly, result.Mesh); e != nil {
+	e = assemblePolyMesh(contours, cfg.MaxVertsPerPoly, result.Mesh)
+	if errors.Is(e, ErrBuild) || e == nil && result.Mesh.flatPolys() > 0 {
+		// Simplification closed a narrow lane. Open it again rather than lose the
+		// way through it. A tile without the fault never comes here and is baked
+		// exactly as before.
+		if separated, mesh := buildSeparated(ctx, chf, cfg); mesh != nil && (e != nil || mesh.flatPolys() < result.Mesh.flatPolys()) {
+			contours, *result.Mesh, e = separated, *mesh, nil
+			reportWarning(ctx, "kept more contour vertices where simplified walls met")
+		}
+	}
+	if e != nil {
+		return nil, e
+	}
+	if n := dropCollapsedPolys(result.Mesh); n > 0 {
+		reportWarning(ctx, "left out polygons without area", n)
+	}
+	if e = connectPolyMesh(contours, result.Mesh); e != nil {
 		return nil, e
 	}
 	if err = check("detail mesh"); err != nil {
@@ -303,6 +319,28 @@ func Build(ctx context.Context, cfg Config, vertices []float32, triangles []int,
 	}
 	result.Diagnostics = append([]Diagnostic(nil), sink.items...)
 	return result, nil
+}
+
+// buildSeparated builds the polygons again from contours kept apart, or returns
+// nil if they do not make a mesh. Its reports are not the build's: the caller
+// then goes on with the mesh it has.
+func buildSeparated(ctx context.Context, chf *CompactHeightfield, cfg Config) (*ContourSet, *PolyMesh) {
+	sink := &diagnosticSink{}
+	ctx = context.WithValue(ctx, diagnosticsKey{}, sink)
+	contours := buildContours(ctx, chf, cfg.MaxSimplificationError, cfg.MaxEdgeLen, int(ContourTessWallEdges), true)
+	if contours == nil {
+		return nil, nil
+	}
+	for _, d := range sink.items {
+		if d.Category == LogError {
+			return nil, nil
+		}
+	}
+	mesh := &PolyMesh{}
+	if assemblePolyMesh(contours, cfg.MaxVertsPerPoly, mesh) != nil {
+		return nil, nil
+	}
+	return contours, mesh
 }
 
 func finite(v float32) bool { return !math.IsNaN(float64(v)) && !math.IsInf(float64(v), 0) }

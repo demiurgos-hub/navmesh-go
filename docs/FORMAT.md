@@ -109,7 +109,8 @@ Bounds must match the canonical tile grid. Recast's polygon-mesh upper Y bound
 includes its voxelized height allowance; the raster region bounds remain fixed.
 Internal polygon adjacency must be reciprocal over a reversed shared edge.
 Self-links, degenerate/nonconvex ground polygons, invalid detail indexes and
-unmatched link metadata are rejected.
+unmatched link metadata are rejected. The baker leaves out polygons without area,
+so a tile that has no other polygon is explicitly empty.
 
 The current baker writes one runtime tile per X/Z column containing all vertical
 spans. Its independently produced heightfield layers are an auxiliary cache

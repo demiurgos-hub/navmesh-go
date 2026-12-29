@@ -9,6 +9,14 @@
   are now ambiguous only if their heights differ by more than the profile's
   `MaxClimb`. Otherwise the highest is selected, whatever the order of the
   polygons. The fix works with existing meshes without rebaking.
+- One polygon without area no longer fails a whole bake. Most came from a lane
+  about one cell wide between a region's outline and a hole in it: simplified
+  separately, the two walls could touch or cross. Such a tile now keeps more
+  contour vertices there, so agents can still use the lane. Any polygon without
+  area that remains is left out and its neighbors are joined to each other. A
+  tile in which no polygon has an area is empty. Tiles without the fault are
+  baked byte for byte as before, and broken polygons are still refused.
+  `recast.BuildPolyMeshChecked` leaves such polygons out as well.
 
 ## [0.1.1] - 2026-12-17
 

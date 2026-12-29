@@ -76,3 +76,20 @@ second-endpoint admission. The exact six-hole regression retains all coordinates
 checks clockwise nonoverlapping triangles and exact outer-minus-hole area, and
 keeps obstacle interiors excluded. This does not flip triangles, remove holes or
 relax Detour validation.
+
+Each contour is simplified alone, here and in pinned C++. The outline of a region
+and the outline of a hole in it can therefore touch or cross where a narrow lane
+runs between them. Triangulation then yields polygons without area or fails.
+C++ passes such polygons on to Detour; Detour validation here refuses them. When
+`Build` finds a polygon that is not clockwise, or triangulation fails, it traces
+the contours again and splits the touching wall edges at raw samples until the
+lane has its width (`separateContours`), within the original error and edge
+limits. Region portals are not split. Other tiles take the original path only,
+so their output is unchanged.
+
+Polygons whose vertices all lie on one line can also come from a contour that
+passes a point twice or touches a region portal. They are left out before
+adjacency is calculated (`dropCollapsedPolys`). A neighbor along the longer side
+is cut at the vertices that divide its edge, so both sides share exact edges, and
+the covered surface stays the same. Reversed, nonconvex and self-crossing
+polygons are not touched and Detour validation still refuses them.

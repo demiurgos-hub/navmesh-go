@@ -858,7 +858,19 @@ func BuildPolyMesh(cset *ContourSet, nvp int, mesh *PolyMesh) {
 }
 
 // BuildPolyMeshChecked constructs a polygon mesh, reporting capacity or topology failure.
+// Polygons without area are left out and their neighbors joined, so the mesh can
+// be empty although the set is not.
 func BuildPolyMeshChecked(cset *ContourSet, nvp int, mesh *PolyMesh) error {
+	if err := assemblePolyMesh(cset, nvp, mesh); err != nil {
+		return err
+	}
+	dropCollapsedPolys(mesh)
+	return connectPolyMesh(cset, mesh)
+}
+
+// assemblePolyMesh triangulates the contours and merges the triangles. The
+// polygons have no adjacency yet, and some may have no area.
+func assemblePolyMesh(cset *ContourSet, nvp int, mesh *PolyMesh) error {
 	if cset == nil || mesh == nil || nvp < 3 || nvp > 6 {
 		return ErrInvalidInput
 	}
@@ -1039,7 +1051,13 @@ func BuildPolyMeshChecked(cset *ContourSet, nvp int, mesh *PolyMesh) error {
 			i--
 		}
 	}
+	return nil
+}
 
+// connectPolyMesh calculates the adjacency of an assembled mesh and the portals
+// to neighboring tiles.
+func connectPolyMesh(cset *ContourSet, mesh *PolyMesh) error {
+	nvp := mesh.Nvp
 	if mesh.Npolys >= 0x8000 {
 		return ErrCapacity
 	}
